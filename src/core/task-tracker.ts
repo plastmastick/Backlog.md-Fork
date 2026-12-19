@@ -27,8 +27,7 @@ type TrackerRow = Pick<Task, "id" | "title" | "status" | "projectKey"> & {
 };
 
 export type TrackerSnapshot =
-	| { login: null }
-	| { login: string; context: string; mine: TrackerRow[]; followed: TrackerRow[] };
+	{ login: null } | { login: string; context: string; mine: TrackerRow[]; followed: TrackerRow[] };
 
 export type TrackerAction = { taskId: string; follow: boolean; context: string; rowToken?: string };
 

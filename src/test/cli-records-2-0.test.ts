@@ -37,6 +37,61 @@ afterEach(async () => {
 });
 
 describe("Backlog 2.0 CLI docs, decisions, task governance, and workspace mobility", () => {
+	it("excludes a guide by frontmatter and brings it back without changing its Markdown", async () => {
+		const core = new Core(root);
+		await initializeFilesystemTestProject(core, "Docs");
+		const guide = join(core.fs.docsDir, "README.md");
+		const body = "# Directory index\r\n\r\n[Guide](guides/README.md)\r\n";
+		await writeFile(guide, body);
+		await mkdir(join(core.fs.docsDir, "guides"));
+		await writeFile(join(core.fs.docsDir, "guides", "README.md"), "# Guide");
+
+		expect((await runCli(root, "doc", "exclude", "./README.md")).exitCode).toBe(0);
+		const marked = `---\r\nexclude-from-backlog: true\r\n---\r\n${body}`;
+		expect(await readFile(guide, "utf8")).toBe(marked);
+		expect((await core.listDocuments()).map((doc) => doc.path)).toEqual(["guides/README.md"]);
+		expect((await runCli(root, "doc", "view", "./README.md")).exitCode).not.toBe(0);
+		expect((await runCli(root, "doc", "adopt", "./README.md")).exitCode).not.toBe(0);
+		expect((await core.previewDocumentAdoption()).files.map((entry) => entry.document.path)).toEqual([
+			"guides/README.md",
+		]);
+		expect(await readFile(guide, "utf8")).toBe(marked);
+
+		expect((await runCli(root, "doc", "exclude", "./README.md", "--undo")).exitCode).toBe(0);
+		expect(await readFile(guide, "utf8")).toBe(body);
+		expect((await core.getDocument("./README.md"))?.title).toBe("Directory index");
+	});
+
+	it("previews existing files, requires a fresh confirmation and preserves paths after adoption", async () => {
+		const core = new Core(root);
+		await initializeFilesystemTestProject(core, "Existing");
+		const config = await core.fs.loadConfig();
+		if (!config) throw new Error("Missing configuration");
+		await core.fs.saveConfig({ ...config, autoAssignDocumentIds: undefined });
+		const file = join(core.fs.docsDir, "notes.md");
+		await writeFile(file, "# Notes\n");
+		const preview = async () => {
+			const result = await runCli(root, "doc", "adopt", "--all");
+			expect(result.exitCode).toBe(0);
+			expect(result.stdout.toString()).toContain("notes.md");
+			const token = result.stdout.toString().match(/--confirm ([a-f0-9]+)/)?.[1];
+			if (!token) throw new Error("Missing confirmation");
+			return token;
+		};
+		const first = await preview();
+		expect(await readFile(file, "utf8")).toBe("# Notes\n");
+		await writeFile(file, "# Changed\n");
+		expect((await runCli(root, "doc", "adopt", "--all", "--confirm", first)).exitCode).not.toBe(0);
+		expect(await readFile(file, "utf8")).toBe("# Changed\n");
+		expect((await runCli(root, "doc", "adopt", "--all", "--confirm", await preview())).exitCode).toBe(0);
+		expect(await new Core(root).getDocument("./notes.md")).toMatchObject({ id: "doc-1", title: "Changed" });
+		expect((await new Core(root).fs.loadConfig())?.autoAssignDocumentIds).toBe(true);
+		const next = join(core.fs.docsDir, "next.md");
+		await writeFile(next, "# Next");
+		expect((await runCli(root, "doc", "list", "--plain")).exitCode).toBe(0);
+		expect(await readFile(next, "utf8")).toBe("# Next");
+	});
+
 	it("supports doc adopt, doc edit, --json/--archived parity, decision accept/reject/supersede/search, and task governing decisions", async () => {
 		const projectDir = join(root, "single");
 		await mkdir(projectDir, { recursive: true });
@@ -52,7 +107,7 @@ describe("Backlog 2.0 CLI docs, decisions, task governance, and workspace mobili
 		const adopted = await runCli(projectDir, "doc", "adopt", "./guides/onboarding.md", "-l", "guide, ops, onboarding");
 		expect(adopted.exitCode).toBe(0);
 		expect(adopted.stdout.toString()).toContain("Adopted document doc-1");
-		expect(existsSync(join(projectDir, "backlog", "docs", "guides", "onboarding.md"))).toBe(false);
+		expect(existsSync(join(projectDir, "backlog", "docs", "guides", "onboarding.md"))).toBe(true);
 
 		const edited = await runCli(
 			projectDir,
@@ -268,7 +323,7 @@ describe("Backlog 2.0 CLI docs, decisions, task governance, and workspace mobili
 		const docListRes = await runCli(workspaceDir, "doc", "list", "--json");
 		expect(docListRes.exitCode).toBe(0);
 		const docListPayload = JSON.parse(docListRes.stdout.toString());
-		expect(docListPayload.kind).toBe("workspace-document-list");
+		expect(docListPayload.kind).toBe("document-list");
 		expect(docListPayload.documents.map((d: { project: string; id: string }) => `${d.project}:${d.id}`)).toEqual([
 			".:doc-1",
 			"shop-fe:doc-1",
@@ -315,7 +370,7 @@ describe("Backlog 2.0 CLI docs, decisions, task governance, and workspace mobili
 
 		// Aggregated workspace decision list + view resolution
 		const decListPayload = JSON.parse((await runCli(workspaceDir, "decision", "list", "--json")).stdout.toString());
-		expect(decListPayload.kind).toBe("workspace-decision-list");
+		expect(decListPayload.kind).toBe("decision-list");
 		expect(decListPayload.decisions.map((d: { project: string; id: string }) => `${d.project}:${d.id}`)).toEqual([
 			".:decision-1",
 			"shop-fe:decision-1",
@@ -336,13 +391,13 @@ describe("Backlog 2.0 CLI docs, decisions, task governance, and workspace mobili
 		const wsDocSearch = await runCli(workspaceDir, "doc", "search", "Runbook");
 		expect(wsDocSearch.exitCode).toBe(0);
 		expect(wsDocSearch.stdout.toString()).toContain("doc-2 - Unique Frontend Runbook");
-		expect(wsDocSearch.stdout.toString()).toMatch(/\[score [0-1]\.\d{2}]/);
+		expect(wsDocSearch.stdout.toString()).toMatch(/\[score [0-1]\.\d{3}]/);
 		expect(wsDocSearch.stdout.toString()).not.toContain("View:");
 
 		const wsDecSearch = await runCli(workspaceDir, "decision", "search", "Monorepo");
 		expect(wsDecSearch.exitCode).toBe(0);
 		expect(wsDecSearch.stdout.toString()).toContain("decision-1 - Use Monorepo");
-		expect(wsDecSearch.stdout.toString()).toMatch(/\[score [0-1]\.\d{2}]/);
+		expect(wsDecSearch.stdout.toString()).toMatch(/\[score [0-1]\.\d{3}]/);
 		expect(wsDecSearch.stdout.toString()).not.toContain("View:");
 
 		// Promote shop-fe/doc-2 to workspace: moves exclusive.png to workspace and copies shared.png while keeping shared.png in shop-fe!
@@ -355,7 +410,7 @@ describe("Backlog 2.0 CLI docs, decisions, task governance, and workspace mobili
 		expect(wsDoc2).toMatchObject({
 			id: "doc-2",
 			title: "Unique Frontend Runbook",
-			path: "runbooks/doc-2 - Unique-Frontend-Runbook.md",
+			path: "runbooks/Unique-Frontend-Runbook.md",
 			sourceProject: "shop-fe",
 			sourceDocumentId: "doc-2",
 		});
@@ -372,7 +427,7 @@ describe("Backlog 2.0 CLI docs, decisions, task governance, and workspace mobili
 		expect(await feCore.getDocument("doc-2")).toMatchObject({
 			id: "doc-2",
 			title: "Unique Frontend Runbook",
-			path: "runbooks/doc-2 - Unique-Frontend-Runbook.md",
+			path: "runbooks/Unique-Frontend-Runbook.md",
 		});
 		expect(existsSync(join(workspaceDir, "backlog", "assets", "exclusive.png"))).toBe(false);
 		expect(existsSync(join(feDir, "backlog", "assets", "exclusive.png"))).toBe(true);

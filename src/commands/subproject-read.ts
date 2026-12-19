@@ -1,6 +1,7 @@
-import { dirname } from "node:path";
 import type { OptionValues } from "commander";
 import { Core } from "../core/backlog.ts";
+import { findLocalDuplicateTaskIds } from "../core/duplicate-task-repair.ts";
+import { parseDraftSort, parseSearchTypes } from "../core/project-list-queries.ts";
 import {
 	collectSuperprojectDecisionSearch,
 	collectSuperprojectDecisions,
@@ -11,41 +12,67 @@ import {
 	collectSuperprojectTasks,
 	formatScopeTag,
 	loadReadableScopes,
-	parseListOption,
 	resolveSuperprojectDecisionForView,
 	resolveSuperprojectDocumentForView,
 	resolveSuperprojectTaskForView,
 	type ScopedTask,
+	type WorkspaceRead,
 } from "../core/superproject-queries.ts";
-import { formatJson, printJson, toDecisionSummaryJson, toDocumentSummaryJson } from "../formatters/json-output.ts";
-import { documentSelector } from "../utils/document-id.ts";
+import {
+	decisionListJson,
+	decisionSearchJson,
+	documentListJson,
+	documentSearchJson,
+	draftListJson,
+	formatJson,
+	printJson,
+	searchJson,
+	taskListJson,
+	toCompactTaskJson,
+	toDecisionSearchResultJson,
+	toDecisionSummaryJson,
+	toDocumentSearchResultJson,
+	toDocumentSummaryJson,
+	toSearchResultJson,
+	toTaskSummaryJson,
+	toWorkspaceEntryJson,
+} from "../formatters/json-output.ts";
+import {
+	formatDecisionListRow,
+	formatDecisionSearchRow,
+	formatDocumentListRow,
+	formatDocumentSearchRow,
+	formatDraftListRow,
+	formatSearchResultRow,
+	formatTaskListRow,
+} from "../formatters/list-row-plain-text.ts";
+import { formatDuplicateTaskIdWarning } from "../utils/duplicate-detection.ts";
 import { formatListWindowFooter, type ListWindow, printListWindow, selectListWindow } from "../utils/list-window.ts";
 import type { ReadOutputMode } from "../utils/read-output-mode.ts";
-import { TASK_SORT_FIELDS } from "../utils/task-sorting.ts";
-import { watchJson } from "./watch-json.ts";
+import { reportRefusal } from "./report-refusal.ts";
+import { watchTaskLists } from "./watch-json.ts";
 
 export { resolveSuperprojectDecisionForView, resolveSuperprojectDocumentForView, resolveSuperprojectTaskForView };
+
+/**
+ * The read for a command that prints the projects of the workspace at `workspaceRoot`. With
+ * `--project <parent>`, the startup hook in src/cli.ts sets BACKLOG_SUPERPROJECT_ROOT to the workspace
+ * the command ran in and the command reads the parent as a workspace; the rows then name projects as
+ * that workspace does, so every printed name works as a `--project` value where the command ran.
+ */
+export function commandWorkspaceRead(workspaceRoot: string): WorkspaceRead {
+	return { root: workspaceRoot, namedFrom: process.env.BACKLOG_SUPERPROJECT_ROOT };
+}
 
 export interface ListExecutionMode {
 	outputMode: ReadOutputMode;
 	listWindow: ListWindow;
 }
 
-function buildWorkspaceTaskJsonPayload(collected: ScopedTask[], listWindow: ListWindow) {
+function workspaceTaskListJson(collected: ScopedTask[], listWindow: ListWindow) {
 	const page = selectListWindow(collected, listWindow);
-	return {
-		schemaVersion: 1,
-		kind: "workspace-task-list" as const,
-		total: page.total,
-		skip: page.skip,
-		nextSkip: page.nextSkip,
-		tasks: page.items.map((entry) => ({
-			project: entry.subproject,
-			treePath: entry.treePath,
-			projectName: entry.projectName,
-			...entry.task,
-		})),
-	};
+	const entries = page.items.map((entry) => toWorkspaceEntryJson(entry, toTaskSummaryJson(entry.task)));
+	return taskListJson(entries, page);
 }
 
 function formatWorkspaceTasksPlain(collected: ScopedTask[], listWindow: ListWindow): string {
@@ -57,8 +84,8 @@ function formatWorkspaceTasksPlain(collected: ScopedTask[], listWindow: ListWind
 	} else {
 		for (const entry of page.items) {
 			const prefix = formatScopeTag({ id: entry.subproject, treePath: entry.treePath });
-			const priority = entry.task.priority ? ` (${entry.task.priority})` : "";
-			lines.push(`${prefix} ${entry.task.id} [${entry.task.status}]${priority} - ${entry.task.title}`);
+			// Workspace lists have no status headings, so every row carries its status.
+			lines.push(`${prefix} ${formatTaskListRow(entry.task, { includeStatus: true })}`);
 		}
 	}
 	const footer = formatListWindowFooter(page, listWindow);
@@ -67,34 +94,45 @@ function formatWorkspaceTasksPlain(collected: ScopedTask[], listWindow: ListWind
 }
 
 async function watchWorkspaceTasks(
-	workspaceRoot: string,
+	workspace: WorkspaceRead,
 	options: OptionValues,
 	outputMode: "json" | "plain",
 	listWindow: ListWindow,
 ): Promise<void> {
-	const scopes = await loadReadableScopes(workspaceRoot);
-	const directories: string[] = [];
-	const inputs: string[] = [];
-	for (const scope of scopes) {
-		const fs = new Core(scope.root).filesystem;
-		directories.push(fs.backlogDir, dirname(fs.configFilePath));
-		inputs.push(
-			fs.tasksDir,
-			...(await fs.getArchivedTaskDirs()),
-			fs.milestonesDir,
-			fs.archiveMilestonesDir,
-			fs.configFilePath,
-		);
-	}
-
-	await watchJson(directories, inputs, async () => {
-		const collected = await collectSuperprojectTasks(workspaceRoot, options);
-		if (outputMode === "json") {
-			return formatJson(buildWorkspaceTaskJsonPayload(collected, listWindow));
-		}
-		return formatWorkspaceTasksPlain(collected, listWindow);
-	});
+	await watchTaskLists(
+		async () => (await loadReadableScopes(workspace)).map((scope) => scope.root),
+		async () => {
+			// A refused option prints its message instead of a list, as in a project.
+			const collected = await reportRefusal(() => collectSuperprojectTasks(workspace, options));
+			if (!collected) return undefined;
+			if (outputMode === "json") {
+				return formatJson(workspaceTaskListJson(collected, listWindow));
+			}
+			return formatWorkspaceTasksPlain(collected, listWindow);
+		},
+	);
 	if (process.exitCode === 130 || process.exitCode === 143) process.exit(process.exitCode);
+}
+
+/**
+ * Prints the duplicate task ID warning that `task list` and `search` print inside a project, once for each workspace
+ * project with duplicate task IDs, after the tag that project's rows carry and with a `doctor` command that works
+ * from the root. Sets exit code 1 as the project does and returns whether any project has duplicates. The root
+ * counts as a project. Projects the workspace cannot read are skipped without a message, because the list or search
+ * that follows already reports them.
+ */
+async function printDuplicateTaskIdWarnings(workspace: WorkspaceRead): Promise<boolean> {
+	const projects = await loadReadableScopes(workspace, { unreadable: "skip" });
+	let hasDuplicateIds = false;
+	for (const project of projects) {
+		const groups = await findLocalDuplicateTaskIds(new Core(project.root, { workspaceRoot: workspace.root }));
+		if (groups.length === 0) continue;
+		const doctorCommand = `backlog --project ${project.treePath} doctor`;
+		console.error(`${formatScopeTag(project)} ${formatDuplicateTaskIdWarning(groups, doctorCommand)}`);
+		process.exitCode = 1;
+		hasDuplicateIds = true;
+	}
+	return hasDuplicateIds;
 }
 
 export async function runSuperprojectTaskList(
@@ -102,24 +140,11 @@ export async function runSuperprojectTaskList(
 	options: OptionValues,
 	listOutput: ListExecutionMode,
 ): Promise<void> {
-	if (options.assignee && options.unassigned) {
-		console.error("--unassigned cannot be combined with --assignee.");
-		process.exitCode = 1;
-		return;
-	}
-	if (options.completed && options.archived) {
-		console.error("--completed cannot be combined with --archived.");
-		process.exitCode = 1;
-		return;
-	}
-	if (options.sort) {
-		const normalizedSort = String(options.sort).trim().toLowerCase();
-		if (!TASK_SORT_FIELDS.includes(normalizedSort)) {
-			console.error(`Invalid sort field: ${options.sort}. Valid values are: ${TASK_SORT_FIELDS.join(", ")}`);
-			process.exitCode = 1;
-			return;
-		}
-	}
+	const workspace = commandWorkspaceRead(workspaceRoot);
+	// The duplicate warning comes first, as in a project. The options are checked by every project's
+	// own query when the tasks are collected below.
+	const hasDuplicateIds = await printDuplicateTaskIdWarnings(workspace);
+	if (hasDuplicateIds && listOutput.outputMode === "json") return;
 	if (options.watch) {
 		if (!options.json && !options.plain) {
 			console.error("--watch requires --plain or --json.");
@@ -127,19 +152,21 @@ export async function runSuperprojectTaskList(
 			return;
 		}
 		const watchFormat = listOutput.outputMode === "json" ? "json" : "plain";
-		await watchWorkspaceTasks(workspaceRoot, options, watchFormat, listOutput.listWindow);
+		await watchWorkspaceTasks(workspace, options, watchFormat, listOutput.listWindow);
 		return;
 	}
 
 	if (listOutput.outputMode === "interactive") {
 		const { runSuperprojectTasksTui } = await import("../ui/superproject-tui.ts");
-		await runSuperprojectTasksTui(workspaceRoot, options);
+		// The view reads its first list before it opens, so a refused option is reported without a screen.
+		await reportRefusal(() => runSuperprojectTasksTui(workspaceRoot, options));
 		return;
 	}
 
-	const collected = await collectSuperprojectTasks(workspaceRoot, options);
+	const collected = await reportRefusal(() => collectSuperprojectTasks(workspace, options));
+	if (!collected) return;
 	if (listOutput.outputMode === "json") {
-		printJson(buildWorkspaceTaskJsonPayload(collected, listOutput.listWindow));
+		printJson(workspaceTaskListJson(collected, listOutput.listWindow));
 		return;
 	}
 
@@ -152,38 +179,28 @@ export async function runSuperprojectSearch(
 	options: OptionValues,
 	listOutput: ListExecutionMode,
 ): Promise<void> {
-	const rawTypes = parseListOption(options.type).map((item) => item.toLowerCase());
-	if (rawTypes.length > 0) {
-		if (parseListOption(options.assignee).length > 0 && !rawTypes.includes("task")) {
-			console.error("--assignee filters task results. Include --type task or omit --type.");
-			process.exitCode = 1;
-			return;
-		}
-		if (parseListOption(options.labels).length > 0 && !rawTypes.includes("task") && !rawTypes.includes("document")) {
-			console.error(
-				"--labels filters task and document results. Include --type task or --type document, or omit --type.",
-			);
-			process.exitCode = 1;
-			return;
-		}
-	}
+	// The type checks do not depend on a project, so they run once. Each project checks the other
+	// filters in its own search when the hits are collected below.
+	const types = await reportRefusal(async () => parseSearchTypes(options));
+	if (!types) return;
+	const workspace = commandWorkspaceRead(workspaceRoot);
+	const hasDuplicateIds = types.includes("task") && (await printDuplicateTaskIdWarnings(workspace));
+	if (hasDuplicateIds && listOutput.outputMode === "json") return;
 	if (listOutput.outputMode === "interactive") {
 		const { runSuperprojectSearchTui } = await import("../ui/superproject-tui.ts");
-		await runSuperprojectSearchTui(workspaceRoot, query, options);
+		// The view reads its first hits before it opens, so a refused filter is reported without a screen.
+		await reportRefusal(() => runSuperprojectSearchTui(workspaceRoot, query, options, types));
 		return;
 	}
 
-	const hits = await collectSuperprojectSearchHits(workspaceRoot, query, options);
+	const hits = await reportRefusal(() => collectSuperprojectSearchHits(workspace, query, options, types));
+	if (!hits) return;
 	if (listOutput.outputMode === "json") {
 		const page = selectListWindow(hits, listOutput.listWindow);
-		printJson({
-			schemaVersion: 1,
-			kind: "workspace-search",
-			total: page.total,
-			skip: page.skip,
-			nextSkip: page.nextSkip,
-			results: page.items,
-		});
+		const entries = page.items.map((hit) =>
+			toWorkspaceEntryJson(hit, toSearchResultJson(hit.result, hit.root, hit.docsDir)),
+		);
+		printJson(searchJson(entries, page));
 		return;
 	}
 
@@ -194,8 +211,7 @@ export async function runSuperprojectSearch(
 		}
 		for (const hit of windowHits) {
 			const prefix = formatScopeTag({ id: hit.subproject, treePath: hit.treePath });
-			const status = hit.status ? ` [${hit.status}]` : "";
-			console.log(`${prefix} (${hit.type}) ${hit.id}${status} - ${hit.title}`);
+			console.log(`${prefix} (${hit.result.type}) ${formatSearchResultRow(hit.result)}`);
 		}
 	});
 }
@@ -205,31 +221,17 @@ export async function runSuperprojectDraftList(
 	options: OptionValues,
 	listOutput: ListExecutionMode,
 ): Promise<void> {
-	const sortField = typeof options.sort === "string" ? options.sort.toLowerCase() : "priority";
-	if (!TASK_SORT_FIELDS.includes(sortField)) {
-		console.error(`Invalid sort field: ${options.sort}. Valid values are: ${TASK_SORT_FIELDS.join(", ")}`);
-		process.exitCode = 1;
-		return;
-	}
-
-	const collected = await collectSuperprojectDrafts(workspaceRoot, sortField, {
-		archived: Boolean(options.archived),
-	});
+	const sortField = await reportRefusal(async () => parseDraftSort(options.sort));
+	if (!sortField) return;
+	const collected = await collectSuperprojectDrafts(
+		commandWorkspaceRead(workspaceRoot),
+		sortField,
+		Boolean(options.archived),
+	);
 	if (listOutput.outputMode === "json") {
 		const page = selectListWindow(collected, listOutput.listWindow);
-		printJson({
-			schemaVersion: 1,
-			kind: "workspace-draft-list",
-			total: page.total,
-			skip: page.skip,
-			nextSkip: page.nextSkip,
-			drafts: page.items.map((entry) => ({
-				project: entry.subproject,
-				treePath: entry.treePath,
-				projectName: entry.projectName,
-				...entry.draft,
-			})),
-		});
+		const entries = page.items.map((entry) => toWorkspaceEntryJson(entry, toCompactTaskJson(entry.draft)));
+		printJson(draftListJson(entries, page));
 		return;
 	}
 
@@ -240,15 +242,9 @@ export async function runSuperprojectDraftList(
 		}
 		for (const entry of windowDrafts) {
 			const prefix = formatScopeTag({ id: entry.subproject, treePath: entry.treePath });
-			const priority = entry.draft.priority ? ` (${entry.draft.priority})` : "";
-			console.log(`${prefix} ${entry.draft.id}${priority} - ${entry.draft.title}`);
+			console.log(`${prefix} ${formatDraftListRow(entry.draft)}`);
 		}
 	});
-}
-
-function formatScoreSuffix(score: number | null): string {
-	if (score === null || score === undefined) return "";
-	return ` [score ${(1 - score).toFixed(2)}]`;
 }
 
 export async function runSuperprojectDocumentList(
@@ -256,22 +252,13 @@ export async function runSuperprojectDocumentList(
 	options: { archived?: boolean; labels?: unknown; search?: unknown },
 	listOutput: ListExecutionMode,
 ): Promise<void> {
-	const collected = await collectSuperprojectDocuments(workspaceRoot, options);
+	const collected = await collectSuperprojectDocuments(commandWorkspaceRead(workspaceRoot), options);
 	if (listOutput.outputMode === "json") {
 		const page = selectListWindow(collected, listOutput.listWindow);
-		printJson({
-			schemaVersion: 1,
-			kind: "workspace-document-list",
-			total: page.total,
-			skip: page.skip,
-			nextSkip: page.nextSkip,
-			documents: page.items.map((entry) => ({
-				project: entry.subproject,
-				treePath: entry.treePath,
-				projectName: entry.projectName,
-				...toDocumentSummaryJson(entry.document, entry.root, entry.docsDir),
-			})),
-		});
+		const entries = page.items.map((entry) =>
+			toWorkspaceEntryJson(entry, toDocumentSummaryJson(entry.document, entry.root, entry.docsDir)),
+		);
+		printJson(documentListJson(entries, page));
 		return;
 	}
 
@@ -282,7 +269,7 @@ export async function runSuperprojectDocumentList(
 		}
 		for (const entry of windowDocs) {
 			const prefix = formatScopeTag({ id: entry.subproject, treePath: entry.treePath });
-			console.log(`${prefix} ${documentSelector(entry.document)} - ${entry.document.title}`);
+			console.log(`${prefix} ${formatDocumentListRow(entry.document)}`);
 		}
 	});
 }
@@ -292,22 +279,11 @@ export async function runSuperprojectDecisionList(
 	options: { archived?: boolean; status?: unknown; search?: unknown },
 	listOutput: ListExecutionMode,
 ): Promise<void> {
-	const collected = await collectSuperprojectDecisions(workspaceRoot, options);
+	const collected = await collectSuperprojectDecisions(commandWorkspaceRead(workspaceRoot), options);
 	if (listOutput.outputMode === "json") {
 		const page = selectListWindow(collected, listOutput.listWindow);
-		printJson({
-			schemaVersion: 1,
-			kind: "workspace-decision-list",
-			total: page.total,
-			skip: page.skip,
-			nextSkip: page.nextSkip,
-			decisions: page.items.map((entry) => ({
-				project: entry.subproject,
-				treePath: entry.treePath,
-				projectName: entry.projectName,
-				...toDecisionSummaryJson(entry.decision),
-			})),
-		});
+		const entries = page.items.map((entry) => toWorkspaceEntryJson(entry, toDecisionSummaryJson(entry.decision)));
+		printJson(decisionListJson(entries, page));
 		return;
 	}
 
@@ -318,9 +294,7 @@ export async function runSuperprojectDecisionList(
 		}
 		for (const entry of windowDecisions) {
 			const prefix = formatScopeTag({ id: entry.subproject, treePath: entry.treePath });
-			const status = entry.decision.status ? ` (${entry.decision.status})` : "";
-			const replacement = entry.decision.supersededBy ? ` [superseded by ${entry.decision.supersededBy}]` : "";
-			console.log(`${prefix} ${entry.decision.id} - ${entry.decision.title}${status}${replacement}`);
+			console.log(`${prefix} ${formatDecisionListRow(entry.decision)}`);
 		}
 	});
 }
@@ -331,23 +305,13 @@ export async function runSuperprojectDocumentSearch(
 	options: { limit?: number },
 	listOutput: ListExecutionMode,
 ): Promise<void> {
-	const collected = await collectSuperprojectDocumentSearch(workspaceRoot, query, options);
+	const collected = await collectSuperprojectDocumentSearch(commandWorkspaceRead(workspaceRoot), query, options);
 	if (listOutput.outputMode === "json") {
 		const page = selectListWindow(collected, listOutput.listWindow);
-		printJson({
-			schemaVersion: 1,
-			kind: "workspace-document-search",
-			total: page.total,
-			skip: page.skip,
-			nextSkip: page.nextSkip,
-			results: page.items.map((entry) => ({
-				project: entry.subproject,
-				treePath: entry.treePath,
-				projectName: entry.projectName,
-				score: entry.result.score,
-				document: toDocumentSummaryJson(entry.result.document, entry.root, entry.docsDir),
-			})),
-		});
+		const entries = page.items.map((entry) =>
+			toWorkspaceEntryJson(entry, toDocumentSearchResultJson(entry.result, entry.root, entry.docsDir)),
+		);
+		printJson(documentSearchJson(entries, page));
 		return;
 	}
 
@@ -358,12 +322,8 @@ export async function runSuperprojectDocumentSearch(
 		}
 		console.log("Documents:");
 		for (const entry of windowHits) {
-			const { document } = entry.result;
 			const prefix = formatScopeTag({ id: entry.subproject, treePath: entry.treePath });
-			const selector = documentSelector(document);
-			const labels = document.labels?.length ? document.labels.join(", ") : "(none)";
-			const metadata = document.kind === "file" ? "" : ` (path: ${document.path ?? "(unknown)"}, labels: ${labels})`;
-			console.log(`  ${prefix} ${selector} - ${document.title}${metadata}${formatScoreSuffix(entry.result.score)}`);
+			console.log(`  ${prefix} ${formatDocumentSearchRow(entry.result)}`);
 		}
 	});
 }
@@ -374,23 +334,11 @@ export async function runSuperprojectDecisionSearch(
 	options: { limit?: number; status?: unknown },
 	listOutput: ListExecutionMode,
 ): Promise<void> {
-	const collected = await collectSuperprojectDecisionSearch(workspaceRoot, query, options);
+	const collected = await collectSuperprojectDecisionSearch(commandWorkspaceRead(workspaceRoot), query, options);
 	if (listOutput.outputMode === "json") {
 		const page = selectListWindow(collected, listOutput.listWindow);
-		printJson({
-			schemaVersion: 1,
-			kind: "workspace-decision-search",
-			total: page.total,
-			skip: page.skip,
-			nextSkip: page.nextSkip,
-			results: page.items.map((entry) => ({
-				project: entry.subproject,
-				treePath: entry.treePath,
-				projectName: entry.projectName,
-				score: entry.result.score,
-				decision: toDecisionSummaryJson(entry.result.decision),
-			})),
-		});
+		const entries = page.items.map((entry) => toWorkspaceEntryJson(entry, toDecisionSearchResultJson(entry.result)));
+		printJson(decisionSearchJson(entries, page));
 		return;
 	}
 
@@ -401,13 +349,8 @@ export async function runSuperprojectDecisionSearch(
 		}
 		console.log("Decisions:");
 		for (const entry of windowHits) {
-			const { decision } = entry.result;
 			const prefix = formatScopeTag({ id: entry.subproject, treePath: entry.treePath });
-			const status = decision.status ? ` (${decision.status})` : "";
-			const replacement = decision.supersededBy ? ` [superseded by ${decision.supersededBy}]` : "";
-			console.log(
-				`  ${prefix} ${decision.id} - ${decision.title}${status}${replacement}${formatScoreSuffix(entry.result.score)}`,
-			);
+			console.log(`  ${prefix} ${formatDecisionSearchRow(entry.result)}`);
 		}
 	});
 }

@@ -14,6 +14,7 @@ import {
 	toTaskDetail,
 	withReadiness,
 } from "../core/task-detail.ts";
+import { isUrlReference } from "../core/task-references.ts";
 import { formatDependencyGraphLines, formatDependencyNodeTuiLabel } from "../formatters/dependency-graph-text.ts";
 import {
 	buildAcceptanceCriteriaItems,
@@ -30,10 +31,11 @@ import {
 	NO_MILESTONE_FILTER_LABEL,
 	NO_MILESTONE_FILTER_VALUE,
 } from "../utils/milestone-filter.ts";
-import { hasAnyPrefix } from "../utils/prefix-config.ts";
+import { hasAnyPrefix, isDraftId } from "../utils/prefix-config.ts";
 import { formatPriorityLabel, getPriorityOptions, normalizePriorityValue } from "../utils/priority-config.ts";
 import { formatReadinessBlockers } from "../utils/readiness.ts";
 import { canonicalTaskId, taskIdsEqual } from "../utils/task-id.ts";
+import { formatVacatedIdCleanupMessage } from "../utils/task-links.ts";
 import { applyTaskFilters, createTaskSearchIndex } from "../utils/task-search.ts";
 import { sectionTasks, sortTasks } from "../utils/task-sorting.ts";
 import { attachSubtaskSummaries } from "../utils/task-subtasks.ts";
@@ -62,7 +64,10 @@ import {
 } from "./components/filter-popup.ts";
 import { type BoundaryNavigationKey, createGenericList, type GenericList } from "./components/generic-list.ts";
 import { openHelpPopup } from "./components/help-popup.ts";
+import { canReadTaskArchitecture, openTaskArchitecture } from "./components/task-architecture.ts";
+import { addTaskComment } from "./components/task-comment.ts";
 import { openTaskComposer } from "./components/task-composer.ts";
+import { openTaskFlow } from "./components/task-flow.ts";
 import { editTaskQuestions } from "./components/task-questions.ts";
 import {
 	type FooterHitZone,
@@ -80,7 +85,7 @@ import {
 	formatEditTaskOutcomeNotice,
 	formatReadOnlyNotice,
 } from "./task-lifecycle.ts";
-import { createTaskRowPrefix, type TaskRowPrefix } from "./task-row-prefix.ts";
+import { createTaskRowFormatter } from "./task-row.ts";
 import { formatTaskTypeBadge } from "./task-type.ts";
 import { getTuiTheme, ROUNDED_BORDER } from "./theme.ts";
 import {
@@ -94,6 +99,23 @@ import {
 	type ScrollableTextInterface,
 } from "./tui.ts";
 import { createScopedKeyBinder, type MountedTabController } from "./views/view-types.ts";
+
+function addArchitectureButton(parent: BoxInterface, open: () => void, right = 1): BoxInterface {
+	const label = typeof parent.width === "number" && parent.width < 40 ? " [Ctrl+G] " : " [Ctrl+G]Architecture ";
+	const button = box({
+		parent,
+		content: label,
+		top: -1,
+		right,
+		width: label.length,
+		height: 1,
+		mouse: true,
+		autoFocus: false,
+		style: { inverse: true, bold: true },
+	}) as BoxInterface;
+	button.on("click", open);
+	return button;
+}
 
 interface TaskListFilterDraft {
 	statusFilter: string[];
@@ -137,34 +159,6 @@ function applyTaskListFilterPick(
 
 export interface TasksMountedController extends MountedTabController {
 	getSelectedTask(): Task | undefined;
-}
-
-export function formatTaskViewerListItem(
-	task: Task,
-	dateFormat?: string,
-	configuredPriorities?: readonly string[],
-	// The list mixes statuses and nothing else names them, so the prefix carries the status
-	// label. Rendering a lone row aligns it against itself.
-	formatPrefix: TaskRowPrefix = createTaskRowPrefix([task], { showStatus: true }),
-): string {
-	const assigneeText = task.assignee?.length
-		? ` {cyan-fg}${task.assignee[0]?.startsWith("@") ? task.assignee[0] : `@${task.assignee[0]}`}{/}`
-		: "";
-	const labelsText = task.labels?.length ? ` {yellow-fg}[${task.labels.join(", ")}]{/}` : "";
-	const typeBadge = formatTaskTypeBadge(task.type);
-	const typeText = typeBadge ? ` ${typeBadge}` : "";
-	// The priority marker takes the place of the dash between ID and title, so it adds no columns
-	// and cannot push the title out of a narrow list.
-	const titleSeparator = formatPriorityMarker(task.priority, configuredPriorities) || "-";
-	const dueDateText = task.dueDate ? ` {gray-fg}(due ${formatDateForDisplay(task.dueDate, { dateFormat })}){/}` : "";
-	const isCrossBranch = Boolean((task as Task & { branch?: string }).branch);
-	const branchText = isCrossBranch ? ` {green-fg}(${(task as Task & { branch?: string }).branch}){/}` : "";
-
-	// The prefix keeps its own color tags, whose {/} would close the cross-branch dim, so the
-	// dim starts at the task id.
-	const prefix = formatPrefix(task);
-	const content = `{bold}${task.id}{/bold}${typeText}${dueDateText} ${titleSeparator} ${task.title}${assigneeText}${labelsText}${branchText}`;
-	return `${prefix}${isCrossBranch ? `{gray-fg}${content}{/}` : content}`;
 }
 
 export function buildTaskViewerMilestoneFilterModel(
@@ -345,7 +339,13 @@ export async function viewTaskEnhanced(
 		onQuit?: () => void;
 		onMounted?: (controller: TasksMountedController) => void;
 		subscribeUpdates?: (
-			update: (nextTasks: Task[], nextStatuses: string[], nextLabels: string[], nextSelectedTask?: Task) => void,
+			update: (
+				nextTasks: Task[],
+				nextStatuses: string[],
+				nextLabels: string[],
+				nextSelectedTask?: Task,
+				readinessTasks?: Task[],
+			) => void,
 		) => void;
 		onTaskChange?: (task: Task) => void;
 		onTabPress?: () => Promise<void>;
@@ -486,7 +486,7 @@ export async function viewTaskEnhanced(
 	}
 
 	// Filters must run on the first render even when returning to a chosen task from the board.
-	// applyFilters keeps that task if visible, otherwise it selects the first matching row.
+	// Keep that task if visible, otherwise select the first matching row.
 	const filtersActive = Boolean(
 		searchQuery ||
 			statusFilter.length > 0 ||
@@ -508,7 +508,6 @@ export async function viewTaskEnhanced(
 
 	// Find the initial selected task
 	let currentSelectedTask = enrichTask(task) ?? task;
-	let selectionRequestId = 0;
 	let noResultsMessage: string | null = null;
 
 	const isEmbedded = Boolean(options.embedded);
@@ -516,7 +515,7 @@ export async function viewTaskEnhanced(
 	const theme = getTuiTheme();
 	const screenTitle = formatTuiTitle(options.title || "Tasks", projectName);
 	const screen = options.screen ?? createScreen({ title: screenTitle });
-	const keys = createScopedKeyBinder(screen, isExternalOverlayOpen);
+	const keys = createScopedKeyBinder(screen, () => isExternalOverlayOpen() || Boolean(filterHeader?.isSearching()));
 
 	const container = box({
 		parent: options.parent ?? screen,
@@ -534,29 +533,6 @@ export async function viewTaskEnhanced(
 
 	// Create filter header component
 	let filterHeader: FilterHeader;
-
-	const focusFilterControl = (filterId: FilterControlId) => {
-		switch (filterId) {
-			case "search":
-				filterHeader.focusSearch();
-				break;
-			case "status":
-				filterHeader.focusStatus();
-				break;
-			case "type":
-				filterHeader.focusType();
-				break;
-			case "priority":
-				filterHeader.focusPriority();
-				break;
-			case "milestone":
-				filterHeader.focusMilestone();
-				break;
-			case "labels":
-				filterHeader.focusLabels();
-				break;
-		}
-	};
 
 	const openFilterPicker = async (filterId: Exclude<FilterControlId, "search">) => {
 		if (filterPopupOpen || modalOpen || isExternalOverlayOpen()) {
@@ -598,7 +574,7 @@ export async function viewTaskEnhanced(
 			notifyFilterChange();
 		} finally {
 			filterPopupOpen = false;
-			focusFilterControl(filterId);
+			filterHeader.focus(filterId);
 			screen.render();
 		}
 	};
@@ -677,8 +653,7 @@ export async function viewTaskEnhanced(
 		height: `100%-${getHeaderHeight() + 1}`,
 		border: ROUNDED_BORDER,
 		style: { bg: "default", border: { fg: theme.borderMuted } },
-		// Every task is listed until a filter or a limit narrows the list; applyFilters() then sets
-		// the count of the rows that are left.
+		// renderFilteredRows replaces the total with the number of matching rows.
 		label: `\u00A0Tasks (${allTasks.length})\u00A0`,
 	}) as BoxInterface;
 
@@ -765,13 +740,7 @@ export async function viewTaskEnhanced(
 	function focusTaskList(targetIndex?: number): void {
 		if (isExternalOverlayOpen()) return;
 		if (!taskList) {
-			if (descriptionBox) {
-				currentFocus = "detail";
-				setActivePane("detail");
-				descriptionBox.focus();
-				updateHelpBar();
-				screen.render();
-			}
+			focusDetailPane();
 			return;
 		}
 		currentFocus = "list";
@@ -841,12 +810,26 @@ export async function viewTaskEnhanced(
 		return sectionTasks(limitedTasks, options.sort, statuses).flatMap((section) => section.tasks);
 	}
 
+	function taskRowFormatter() {
+		const paneWidth = typeof taskListPane.width === "number" ? taskListPane.width : getTerminalWidth();
+		return createTaskRowFormatter(filteredTasks, {
+			view: "list",
+			width: paneWidth - 4,
+			dateFormat,
+			statuses,
+			priorities: priorityOrder,
+		});
+	}
+
 	// Recomputes the rows and refreshes the task list, keeping the selection on the same task. When
 	// that task is no longer among the rows, the selection moves to the first row.
 	function applyFilters() {
 		filteredTasks = listRows();
-		taskRowPrefix = createTaskRowPrefix(filteredTasks, { showStatus: true, statuses });
+		formatRow = taskRowFormatter();
+		renderFilteredRows();
+	}
 
+	function renderFilteredRows() {
 		// Update the task list label
 		if (taskListPane.setLabel) {
 			taskListPane.setLabel(
@@ -855,7 +838,6 @@ export async function viewTaskEnhanced(
 		}
 
 		if (filteredTasks.length === 0) {
-			selectionRequestId++;
 			replaceTaskList();
 			const activeFilters: string[] = needsFeedbackFilter ? ["Needs feedback"] : [];
 			const trimmedQuery = searchQuery.trim();
@@ -952,26 +934,12 @@ export async function viewTaskEnhanced(
 		}
 	}
 
-	async function applySelection(selectedTask: Task | null) {
-		if (!selectedTask) return;
-		if (currentSelectedTask && selectedTask.id === currentSelectedTask.id) {
-			return;
-		}
-		const selected = enrichTask(selectedTask) ?? selectedTask;
-		currentSelectedTask = selected;
+	// The live list already holds complete rows. Keep this selection on its
+	// captured revision until the watcher publishes the next list.
+	function applySelection(selectedTask: Task | null) {
+		if (!selectedTask || selectedTask.id === currentSelectedTask.id) return;
+		currentSelectedTask = enrichTask(selectedTask) ?? selectedTask;
 		options.onTaskChange?.(currentSelectedTask);
-		const requestId = ++selectionRequestId;
-		refreshDetailPane();
-		screen.render();
-		const refreshed = await core.getTaskWithSubtasks(selectedTask.id, allTasks);
-		// A filter or watcher may have replaced this row while its detail was loading.
-		if (requestId !== selectionRequestId || currentSelectedTask !== selected) {
-			return;
-		}
-		if (refreshed) {
-			currentSelectedTask = refreshed;
-			options.onTaskChange?.(refreshed);
-		}
 		refreshDetailPane();
 		screen.render();
 	}
@@ -994,14 +962,12 @@ export async function viewTaskEnhanced(
 			left: 1,
 			width: "100%-4",
 			height: "100%-3",
-			itemRenderer: (task: Task) => formatTaskViewerListItem(task, dateFormat, priorityOrder, taskRowPrefix),
+			itemRenderer: (task: Task) => formatRow(task),
 			onSelect: (selected: Task | Task[]) => {
 				const selectedTask = Array.isArray(selected) ? selected[0] : selected;
-				void applySelection(selectedTask || null);
+				applySelection(selectedTask || null);
 			},
-			onHighlight: (selected: Task | null) => {
-				void applySelection(selected);
-			},
+			onHighlight: applySelection,
 			onBoundaryNavigation: (direction, selectedIndex, total, key) => {
 				const navigation = resolveListBoundaryNavigation(direction, selectedIndex, total, key);
 				if (navigation === "move") {
@@ -1009,7 +975,7 @@ export async function viewTaskEnhanced(
 				}
 				if (navigation === "search") {
 					pendingSearchWrap = direction === "up" ? "to-last" : "to-first";
-					filterHeader.focusSearch();
+					filterHeader.focus("search");
 				}
 				// "stay" consumes the key so vim navigation neither wraps nor leaves the list.
 				return true;
@@ -1060,6 +1026,7 @@ export async function viewTaskEnhanced(
 
 	// Detail pane widgets, replaced together by refreshDetailPane()
 	let headerDetailBox: BoxInterface | undefined;
+	let architectureButton: BoxInterface | undefined;
 	let detailActionStrip: InlineActionStrip | undefined;
 	let divider: LineInterface | undefined;
 	let descriptionBox: ScrollableTextInterface | undefined;
@@ -1069,7 +1036,7 @@ export async function viewTaskEnhanced(
 	 * replaceTaskList() does: the new widgets take focus before the old ones are destroyed.
 	 */
 	function refreshDetailPane() {
-		const previousWidgets = [headerDetailBox, detailActionStrip, divider, descriptionBox];
+		const previousWidgets = [headerDetailBox, architectureButton, detailActionStrip, divider, descriptionBox];
 		const detailHadFocus = descriptionBox !== undefined && screen.focused === descriptionBox;
 		buildDetailPane();
 		if (detailHadFocus) {
@@ -1078,6 +1045,33 @@ export async function viewTaskEnhanced(
 		for (const widget of previousWidgets) {
 			widget?.destroy();
 		}
+	}
+
+	// The board snapshot does not contain drafts or the selected branch's own revisions.
+	// Wait for those records before displaying their dependency graph.
+	let loadedDetails: { task: Task; detail?: TaskDetail } | undefined;
+	function selectedTaskDetail(): Task | TaskDetail {
+		const selected = currentSelectedTask;
+		if (!selected.fieldSources?.content && !selected.dependencies.some(isDraftId)) {
+			loadedDetails = undefined;
+			return toTaskDetail(selected, resolveDependencyCorpus(), { milestones: milestoneEntities, archivedMilestones });
+		}
+		if (loadedDetails?.task === selected) return loadedDetails.detail ?? selected;
+		loadedDetails = { task: selected };
+		void loadTaskDetail(core, selected).then(
+			(detail) => {
+				if (viewerClosed || currentSelectedTask !== selected || loadedDetails?.task !== selected) return;
+				loadedDetails.detail = detail;
+				refreshDetailPane();
+				screen.render();
+			},
+			(error) => {
+				if (viewerClosed || currentSelectedTask !== selected) return;
+				const message = error instanceof Error ? error.message : String(error);
+				showTransientHelp(` {red-fg}${blessed.helpers.escape(message)}{/}`);
+			},
+		);
+		return selected;
 	}
 
 	// Call refreshDetailPane() instead: it also removes the widgets these replace.
@@ -1102,7 +1096,7 @@ export async function viewTaskEnhanced(
 					return true;
 				}
 				pendingSearchWrap = null;
-				filterHeader.focusSearch();
+				filterHeader.focus("search");
 				return false;
 			};
 
@@ -1174,6 +1168,7 @@ export async function viewTaskEnhanced(
 			});
 
 			descriptionBox = undefined;
+			architectureButton = undefined;
 			detailActionStrip = undefined;
 			divider = undefined;
 			const messageBox = scrollabletext({
@@ -1198,8 +1193,7 @@ export async function viewTaskEnhanced(
 
 		screen.title = formatTuiTitle(`Task ${currentSelectedTask.id} - ${currentSelectedTask.title}`, projectName);
 
-		const detailContent = generateDetailContent(toTaskDetail(currentSelectedTask, resolveDependencyCorpus()), {
-			resolveMilestoneLabel,
+		const detailContent = generateDetailContent(selectedTaskDetail(), {
 			dateFormat,
 			configuredPriorities: priorityOrder,
 			configuredStatuses: statuses,
@@ -1229,6 +1223,9 @@ export async function viewTaskEnhanced(
 			content: detailContent.headerContent.join("\n"),
 		}) as BoxInterface;
 
+		architectureButton = canReadTaskArchitecture(core.filesystem, currentSelectedTask)
+			? addArchitectureButton(detailPane, handleArchitecture)
+			: undefined;
 		detailActionStrip = createInlineActionStrip({
 			parent: detailPane,
 			top: headerLineCount,
@@ -1238,27 +1235,46 @@ export async function viewTaskEnhanced(
 		const readOnly = isReadOnlyTask(currentSelectedTask);
 		const actionPills: InlineActionPill[] = [];
 		if (typeof core.createTaskFromInput === "function") {
-			actionPills.push({ id: "new", label: "N New", onPress: () => void handleCreateTask() });
+			actionPills.push({ id: "new", shortcut: "N", label: "New", onPress: () => void handleCreateTask() });
 		}
 		if (!readOnly) {
-			actionPills.push({ id: "edit", label: "E Edit", active: true, onPress: () => void openCurrentTaskInEditor() });
-			actionPills.push({ id: "questions", label: "W Questions", onPress: () => void handleQuestions() });
+			actionPills.push({
+				id: "edit",
+				shortcut: "E",
+				label: "Edit",
+				active: true,
+				onPress: () => void openCurrentTaskInEditor(),
+			});
+			actionPills.push({
+				id: "questions",
+				shortcut: "W",
+				label: "Questions",
+				onPress: () => void handleDiscussion("questions"),
+			});
+			actionPills.push({
+				id: "comment",
+				shortcut: "C",
+				label: "Comment",
+				onPress: () => void handleDiscussion("comment"),
+			});
 			if (typeof core.demoteTask === "function" && currentSelectedTask.status.trim().toLowerCase() !== "draft") {
 				actionPills.push({
 					id: "demote",
-					label: "Shift+D Demote",
+					shortcut: "Shift+D",
+					label: "Demote",
 					tone: "waiting",
 					onPress: () => void handleDemoteTask(),
 				});
 			}
 			actionPills.push({
 				id: "archive",
-				label: "A Archive",
+				shortcut: "A",
+				label: "Archive",
 				tone: "waiting",
 				onPress: () => void archiveCurrentTask(currentSelectedTask),
 			});
 		}
-		actionPills.push({ id: "yank", label: "Y Yank", onPress: () => void handleYank() });
+		actionPills.push({ id: "yank", shortcut: "Y", label: "Yank", onPress: () => void handleYank() });
 		detailActionStrip.update(actionPills);
 
 		divider = line({
@@ -1300,20 +1316,21 @@ export async function viewTaskEnhanced(
 
 		let content = "";
 
+		const hasSelection = noResultsMessage === null;
 		const filterFocus = filterHeader.getCurrentFocus();
 		if (currentFocus === "filters" && filterFocus) {
 			if (filterFocus === "search") {
 				content =
-					" {cyan-fg}[←/→]{/} Cursor (edge=Prev/Next) | {cyan-fg}[↑/↓]{/} Back to Tasks | {cyan-fg}[Esc]{/} Cancel | {gray-fg}(Live search){/}";
+					" {cyan-fg}[←/→]{/}Cursor (edge=Prev/Next) | {cyan-fg}[↑/↓]{/}Back to Tasks | {cyan-fg}[Esc]{/}Cancel | {gray-fg}(Live search){/}";
 			} else {
-				content = " {cyan-fg}[Enter/Space]{/} Open Picker | {cyan-fg}[←/→]{/} Prev/Next | {cyan-fg}[Esc]{/} Back";
+				content = " {cyan-fg}[Enter/Space]{/}Open Picker | {cyan-fg}[←/→]{/}Prev/Next | {cyan-fg}[Esc]{/}Back";
 			}
-		} else if (currentFocus === "detail") {
+		} else if (currentFocus === "detail" && hasSelection) {
 			content =
-				" {cyan-fg}[Tab]{/} View | {cyan-fg}[←]{/} List | {cyan-fg}[↑↓]{/} Scroll | {cyan-fg}[E]{/} Edit | {cyan-fg}[W]{/} Questions | {cyan-fg}[Y]{/} Yank | {cyan-fg}[?]{/} Help | {cyan-fg}[q]{/} Quit";
+				" {cyan-fg}[Tab]{/}View | {cyan-fg}[←]{/}List | {cyan-fg}[↑↓]{/}Scroll | {cyan-fg}[E]{/}Edit | {cyan-fg}[W]{/}Questions | {cyan-fg}[C]{/}Comment | {cyan-fg}[Y]{/}Yank | {cyan-fg}[?]{/}Help | {cyan-fg}[q]{/}Quit";
 		} else {
-			// Task list help
 			content = getTaskListFooterContent({
+				hasSelection,
 				hasRepoSwitcher: Boolean(options.superprojectSwitcher),
 			});
 		}
@@ -1329,7 +1346,11 @@ export async function viewTaskEnhanced(
 		const selectedTask = currentSelectedTask;
 
 		try {
-			const result = await core.editTaskInTui(selectedTask.id, screen, selectedTask);
+			const result = await runWithModalGuard(() =>
+				core.editTaskInTui(selectedTask.id, screen, selectedTask, (message) =>
+					openConfirmPopup({ screen, title: "Confirm task change", message: blessed.helpers.escape(message) }),
+				),
+			);
 			const notice = formatEditTaskOutcomeNotice(selectedTask, result);
 			if (result.reason) {
 				showTransientHelp(notice);
@@ -1347,9 +1368,10 @@ export async function viewTaskEnhanced(
 				if (index >= 0) {
 					allTasks[index] = result.task;
 				}
-				const enhancedTask = enrichTask(result.task) ?? result.task;
-				currentSelectedTask = enhancedTask;
-				options.onTaskChange?.(enhancedTask);
+				if (currentSelectedTask.id === selectedTask.id) {
+					currentSelectedTask = enrichTask(result.task) ?? result.task;
+					options.onTaskChange?.(currentSelectedTask);
+				}
 				taskSearchIndex = createTaskSearchIndex(allTasks);
 			}
 
@@ -1406,7 +1428,14 @@ export async function viewTaskEnhanced(
 		if (notice) showTransientHelp(notice);
 	};
 
-	const handleQuestions = async () => {
+	const handleArchitecture = async () => {
+		if (modalOpen || filterPopupOpen || currentFocus === "filters" || noResultsMessage) return;
+		const target = currentFocus === "detail" ? currentSelectedTask : getCurrentShortcutTask();
+		if (!target || !canReadTaskArchitecture(core.filesystem, target)) return;
+		await runWithModalGuard(() => openTaskArchitecture(screen, core.filesystem, target));
+	};
+
+	const handleDiscussion = async (action: "questions" | "comment") => {
 		if (modalOpen || filterPopupOpen || currentFocus === "filters" || noResultsMessage) return;
 		const targetTask = currentFocus === "detail" ? currentSelectedTask : getCurrentShortcutTask();
 		if (!targetTask) return;
@@ -1418,9 +1447,11 @@ export async function viewTaskEnhanced(
 		try {
 			const updated = await runWithModalGuard(async () => {
 				if (targetTask.filePath && dirname(targetTask.filePath) === (await core.filesystem.getDraftsDir())) {
-					throw new Error("Questions are available on tasks after draft promotion.");
+					throw new Error("Task discussion is available after draft promotion.");
 				}
-				return editTaskQuestions(screen, core, targetTask);
+				return action === "comment"
+					? addTaskComment(screen, core, targetTask)
+					: editTaskQuestions(screen, core, targetTask);
 			});
 			if (updated) {
 				const index = allTasks.findIndex((entry) => entry.id === targetTask.id);
@@ -1511,14 +1542,17 @@ export async function viewTaskEnhanced(
 		);
 		if (!ok) return;
 		try {
-			const res = await core.demoteTask(targetTask.id);
-			if (!res.success) {
+			const demotion = await core.demoteTask(targetTask.id);
+			if (!demotion) {
 				showTransientHelp(` {red-fg}Could not demote ${targetTask.id}.{/}`);
 				return;
 			}
 			readinessSnapshot = readinessSnapshot?.filter((candidate) => !taskIdsEqual(candidate.id, targetTask.id)) ?? null;
 			removeTaskFromCurrentView(targetTask.id);
-			showTransientHelp(` {green-fg}Demoted ${targetTask.id} to Drafts.{/}`);
+			// The footer puts each " | " segment on its own row when the line does not fit.
+			const cleanup = formatVacatedIdCleanupMessage(targetTask.id, demotion);
+			const cleanupNotice = cleanup ? ` | ${blessed.helpers.escape(cleanup).split("\n").join(" | ")}` : "";
+			showTransientHelp(` {green-fg}Demoted ${targetTask.id} to Drafts.{/}${cleanupNotice}`);
 		} catch (error) {
 			showTransientHelp(
 				` {red-fg}${blessed.helpers.escape(error instanceof Error ? error.message : String(error))}{/}`,
@@ -1530,6 +1564,7 @@ export async function viewTaskEnhanced(
 	let viewerClosed = false;
 	const handleResize = () => {
 		filterHeader.rebuild();
+		formatRow = taskRowFormatter();
 		taskList?.updateItems(filteredTasks);
 		updateHelpBar();
 	};
@@ -1559,7 +1594,7 @@ export async function viewTaskEnhanced(
 	keys.bind(["/", "C-f"], () => {
 		if (modalOpen) return;
 		pendingSearchWrap = null;
-		filterHeader.focusSearch();
+		filterHeader.focus("search");
 	});
 
 	keys.bind(["n", "N"], () => {
@@ -1604,7 +1639,36 @@ export async function viewTaskEnhanced(
 		notifyFilterChange();
 	});
 
-	keys.bind(["w", "W"], () => void handleQuestions());
+	keys.bind(["v", "V"], async () => {
+		if (modalOpen || filterPopupOpen || currentFocus === "filters") return;
+		const chosen = await runWithModalGuard(() => openTaskFlow(screen, core, filteredTasks));
+		if (!chosen) return;
+		const index = filteredTasks.findIndex((task) => task.id === chosen.id);
+		if (index < 0) {
+			// Outside blockers have no matching list row. Keep shortcuts on the original selection.
+			await runWithModalGuard(async () => {
+				const dismissed = Promise.withResolvers<void>();
+				const popup = await createTaskPopup(screen, await loadTaskDetail(core, chosen), {
+					configuredPriorities: priorityOrder,
+					configuredStatuses: statuses,
+					dateFormat,
+					onDismiss: dismissed.resolve,
+				});
+				if (!popup) return;
+				popup.contentArea.key(["q"], () => dismissed.resolve());
+				await dismissed.promise;
+				popup.close();
+			});
+			focusTaskList();
+			return;
+		}
+		focusTaskList(index);
+		focusDetailPane();
+	});
+
+	keys.bind(["C-g"], () => void handleArchitecture());
+	keys.bind(["w", "W"], () => void handleDiscussion("questions"));
+	keys.bind(["c", "C"], () => void handleDiscussion("comment"));
 	keys.bind(["y", "Y"], () => void handleYank());
 	keys.bind(["D", "S-d"], () => void handleDemoteTask());
 
@@ -1651,7 +1715,7 @@ export async function viewTaskEnhanced(
 				const choices = await switcher.loadChoices();
 				const chosen = await openSingleSelectFilterPopup({
 					screen,
-					title: "Switch Repository",
+					title: "Switch Project",
 					choices,
 					selectedValue: switcher.currentId,
 				});
@@ -1695,22 +1759,21 @@ export async function viewTaskEnhanced(
 		if (options.exitOnQuit !== false) process.exit(0);
 	});
 
-	// Initial setup
-	updateHelpBar();
-
 	// The rows the list shows. applyFilters() replaces them whenever the tasks or the filters change.
 	let filteredTasks = listRows();
-	let taskRowPrefix = createTaskRowPrefix(filteredTasks, { showStatus: true, statuses });
+	let formatRow = taskRowFormatter();
 
 	// A list opened on a chosen task keeps showing that task's details even when the list has no
 	// rows (a draft opened in a project without tasks, for example). Otherwise it starts on its
 	// first row.
 	if (startOnFirstRow || filtersActive) {
-		applyFilters();
+		renderFilteredRows();
 	} else {
 		taskList = createTaskList();
+		refreshDetailPane();
 	}
-	options.subscribeUpdates?.((nextTasks, nextStatuses, nextLabels, nextSelectedTask) => {
+	options.subscribeUpdates?.((nextTasks, nextStatuses, nextLabels, nextSelectedTask, readinessTasks) => {
+		if (readinessTasks) readinessSnapshot = readinessTasks;
 		allTasks = nextTasks;
 		statuses = nextStatuses;
 		labels = nextLabels;
@@ -1728,19 +1791,13 @@ export async function viewTaskEnhanced(
 		}
 		applyFilters();
 	});
-	refreshDetailPane();
 
 	if (options.startWithSearchFocus) {
-		filterHeader.focusSearch();
+		filterHeader.focus("search");
 	} else if (options.startWithDetailFocus) {
-		if (descriptionBox) {
-			focusDetailPane();
-		}
+		focusDetailPane();
 	} else {
-		// Focus the task list initially and highlight it
-		if (taskList) {
-			focusTaskList();
-		}
+		focusTaskList();
 	}
 
 	options.onMounted?.({
@@ -1776,7 +1833,6 @@ export async function viewTaskEnhanced(
 
 export interface TaskDetailContentOptions {
 	configuredStatuses?: readonly string[];
-	resolveMilestoneLabel?: (milestone: string) => string;
 	dateFormat?: string;
 	/** The configured priorities, highest first. The priority marker takes its direction from them. */
 	configuredPriorities?: readonly string[];
@@ -1787,7 +1843,7 @@ export function generateDetailContent(
 	task: Task | TaskDetail,
 	options: TaskDetailContentOptions = {},
 ): { headerContent: string[]; bodyContent: string[] } {
-	const { resolveMilestoneLabel, dateFormat, configuredPriorities } = options;
+	const { dateFormat, configuredPriorities } = options;
 	const headerContent = [
 		` ${formatColoredStatus(task.status, isTerminalStatus(task.status, options.configuredStatuses ?? DEFAULT_STATUSES))} {bold}{blue-fg}${task.id}{/blue-fg}{/bold} - ${task.title}`,
 	];
@@ -1836,7 +1892,7 @@ export function generateDetailContent(
 		metadata.push(`{bold}Reporter:{/bold} {cyan-fg}${reporterText}{/}`);
 	}
 	if (task.milestone) {
-		const milestoneLabel = resolveMilestoneLabel ? resolveMilestoneLabel(task.milestone) : task.milestone;
+		const milestoneLabel = ("resolvedMilestone" in task && task.resolvedMilestone?.title) || task.milestone;
 		metadata.push(`{bold}Milestone:{/bold} {magenta-fg}${milestoneLabel}{/}`);
 	}
 	if (task.parentTaskId) {
@@ -1893,8 +1949,8 @@ export function generateDetailContent(
 	if (task.references?.length) {
 		bodyContent.push(formatHeading("References", 2));
 		const formattedRefs = task.references.map((ref) => {
-			// Color URLs differently from file paths
-			if (ref.startsWith("http://") || ref.startsWith("https://")) {
+			// Color URLs differently from everything else
+			if (isUrlReference(ref)) {
 				return `  {cyan-fg}${ref}{/}`;
 			}
 			return `  {yellow-fg}${ref}{/}`;
@@ -2020,7 +2076,7 @@ export function generateDetailContent(
 export async function createTaskPopup(
 	screen: ScreenInterface,
 	task: Task,
-	options: TaskDetailContentOptions = {},
+	options: TaskDetailContentOptions & { onArchitecture?: () => Promise<void> } = {},
 ): Promise<{
 	background: BoxInterface;
 	popup: BoxInterface;
@@ -2093,12 +2149,13 @@ export async function createTaskPopup(
 		style: { fg: theme.borderMuted },
 	});
 
+	const closeBadgeContent = popupWidth >= 36 ? " [Esc]Close " : " [Esc] ";
 	const escBadge = box({
 		parent: popup,
-		content: " ✕ Close ",
+		content: closeBadgeContent,
 		top: -1,
 		right: 1,
-		width: 9,
+		width: closeBadgeContent.length,
 		height: 1,
 		mouse: true,
 		style: { inverse: true, bold: true },
@@ -2122,6 +2179,11 @@ export async function createTaskPopup(
 	}) as ScrollableTextInterface;
 
 	addScrollKeys(contentArea, screen);
+
+	if (options.onArchitecture) {
+		contentArea.key(["C-g"], options.onArchitecture);
+		addArchitectureButton(popup, options.onArchitecture, closeBadgeContent.length + 2);
+	}
 
 	let closed = false;
 	const closePopup = () => {

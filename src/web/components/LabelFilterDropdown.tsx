@@ -1,6 +1,7 @@
 import { type KeyboardEvent, useEffect, useRef, useState } from "react";
 import { useI18n } from "../contexts/I18nContext";
-import { buttonClass, POPOVER_ITEM, POPOVER_MENU } from "./ui";
+import { ChevronDownIcon, mergeRefs, POPOVER_ITEM, POPOVER_MENU, usePresence } from "./ui";
+import { SELECT_TRIGGER } from "./ui/controls";
 
 interface LabelFilterDropdownProps {
 	availableLabels: string[];
@@ -34,6 +35,7 @@ export default function LabelFilterDropdown({
 	const [isOpen, setIsOpen] = useState(false);
 	const buttonRef = useRef<HTMLButtonElement | null>(null);
 	const menuRef = useRef<HTMLDivElement | null>(null);
+	const menuPresence = usePresence<HTMLDivElement>(isOpen, 140);
 
 	useEffect(() => {
 		if (!isOpen) return;
@@ -75,24 +77,24 @@ export default function LabelFilterDropdown({
 				onClick={() => setIsOpen((open) => !open)}
 				aria-expanded={isOpen}
 				aria-controls={menuId}
-				className={buttonClass({ variant: "secondary", className: `${className} justify-between text-left font-normal` })}
+				className={`${SELECT_TRIGGER} ${className}`}
 			>
-				<div className="flex items-center justify-between gap-2">
-					<span>{effectiveLabel}</span>
-					<span className="truncate text-xs text-ink-3">
-						{selectedLabels.length === 0
-							? effectiveEmptyLabel
-							: selectedLabels.length === 1
-								? selectedLabels[0]
-								: t("tasks.selectedCount", { count: selectedLabels.length })}
-					</span>
-				</div>
+				<span>{effectiveLabel}</span>
+				<span className="ml-auto truncate text-ink-3">
+					{selectedLabels.length === 0
+						? effectiveEmptyLabel
+						: selectedLabels.length === 1
+							? selectedLabels[0]
+							: t("tasks.selectedCount", { count: selectedLabels.length })}
+				</span>
+				<ChevronDownIcon className={`size-3.5 shrink-0 text-ink-3 transition-transform duration-150 ${isOpen ? "rotate-180" : ""}`} />
 			</button>
-			{isOpen && (
+			{menuPresence.isPresent && (
 				<div
 					id={menuId}
-					ref={menuRef}
-					className={`absolute mt-1 max-h-56 w-[220px] ${POPOVER_MENU}`}
+					ref={mergeRefs(menuPresence.ref, menuRef)}
+					data-state={menuPresence.state}
+					className={`absolute mt-1 max-h-56 w-[220px] origin-top-left ${POPOVER_MENU}`}
 				>
 					{availableLabels.length === 0 ? (
 						<div className="px-2.5 py-1.5 text-[13px] text-ink-3">{effectiveNoOptionsLabel}</div>

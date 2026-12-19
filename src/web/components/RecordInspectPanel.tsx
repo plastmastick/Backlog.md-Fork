@@ -1,31 +1,27 @@
+import { readTaskRouteState } from "../lib/task-links";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import {
-	DECISION_SECTION_KEYS,
-	getAdditionalDecisionMarkdown,
-} from "../../markdown/structured-sections";
-import type { Decision, Document, Task } from "../../types";
+import type { Decision, Document } from "../../types";
 import { decisionIdKey } from "../../utils/decision-id";
 import { documentIdKey } from "../../utils/document-id";
-import { canonicalTaskId } from "../../utils/task-id";
 import { useAddressBarLocation } from "../contexts/AddressBarLocationContext";
 import { useBrowserAccess } from "../contexts/BrowserAccessContext";
 import { useI18n } from "../contexts/I18nContext";
 import { useRecordLinkIndices } from "../contexts/TaskIdIndexContext";
 import { useTheme } from "../contexts/ThemeContext";
-import type { TranslationKey } from "../i18n";
 import {
-	type ActivePanelRecord,
 	buildCloseOverlayPanelNavigation,
 	buildPopPanelNavigation,
 	readActivePanelRecord,
 	readPanelNavigationState,
 	resolveRecordFromIndices,
 } from "../lib/record-panel";
-import { collectReadingSections } from "../utils/reading-markdown";
+import { DecisionContent, useDecisionContent } from "./DecisionContent";
+import { DecisionStatusBadge } from "./DecisionStatus";
+import StoredDate from "./StoredDate";
 import MermaidMarkdown from "./MermaidMarkdown";
 import { getEditorToolbarLabels } from "./markdown-editor/labels";
-import { Button, ButtonLink, CloseIcon, ExpandIcon, IconButton } from "./ui";
+import { Button, ButtonLink, CloseIcon, Drawer, ExpandIcon, IconButton, useLatestDefined } from "./ui";
 
 function DocumentPanelContent({ doc, theme }: { doc: Document; theme: "light" | "dark" }) {
 	const labels = doc.kind !== "file" ? (doc.labels ?? []) : [];
@@ -54,94 +50,18 @@ function DocumentPanelContent({ doc, theme }: { doc: Document; theme: "light" | 
 	);
 }
 
-function DecisionPanelContent({ decision, theme }: { decision: Decision; theme: "light" | "dark" }) {
-	const { t } = useI18n();
-	const compiled = useMemo(
-		() =>
-			collectReadingSections([
-				...DECISION_SECTION_KEYS.map((key) => ({
-					title: t(`decisions.section.${key}` as TranslationKey),
-					body: decision[key]?.trim() || t("decisions.notRecorded"),
-				})),
-				{ body: getAdditionalDecisionMarkdown(decision.rawContent) },
-			]),
-		[decision, t],
-	);
-
+function DecisionPanelContent({ decision }: { decision: Decision }) {
+	const content = useDecisionContent(decision);
 	return (
 		<div className="space-y-4">
 			<div>
 				<h1 className="record-title">{decision.title}</h1>
 				<div className="record-meta mt-1.5">
-					<span>{decision.id}</span>
-					{decision.status && (
-						<span className="rounded-chip bg-surface-2 px-1.5 py-0.5 text-ink-2">{decision.status}</span>
-					)}
-					{decision.date && <span>{decision.date}</span>}
+					<DecisionStatusBadge status={decision.status} />
+					{decision.date && <StoredDate value={decision.date} />}
 				</div>
 			</div>
-			<div className="record-markdown task-markdown" data-color-mode={theme}>
-				<MermaidMarkdown
-					source={compiled.source}
-					theme={theme}
-					sectionHeadings={compiled.headings}
-				/>
-			</div>
-		</div>
-	);
-}
-
-function TaskSectionBlock({
-	title,
-	source,
-	theme,
-}: {
-	title: string;
-	source?: string;
-	theme: "light" | "dark";
-}) {
-	if (!source?.trim()) return null;
-	return (
-		<section className="space-y-2">
-			<h2 className="section-caption">{title}</h2>
-			<div className="record-markdown task-markdown" data-color-mode={theme}>
-				<MermaidMarkdown source={source} theme={theme} />
-			</div>
-		</section>
-	);
-}
-
-function TaskPanelContent({ task, theme }: { task: Task; theme: "light" | "dark" }) {
-	const { t } = useI18n();
-	const criteria = task.acceptanceCriteriaItems ?? [];
-	return (
-		<div className="space-y-5">
-			<div>
-				<h1 className="record-title">{task.title}</h1>
-				<div className="record-meta mt-1.5">
-					<span>{task.id}</span>
-					<span className="rounded-chip bg-surface-2 px-1.5 py-0.5 text-ink-2">{task.status}</span>
-					{task.priority && <span>{task.priority}</span>}
-					{task.assignee?.length > 0 && <span>{task.assignee.join(", ")}</span>}
-				</div>
-			</div>
-			<TaskSectionBlock title={t("taskDetails.description")} source={task.description} theme={theme} />
-			{criteria.length > 0 && (
-				<section className="space-y-2">
-					<h2 className="section-caption">{t("taskDetails.acceptanceCriteria")}</h2>
-					<ul className="space-y-1.5 text-sm text-ink">
-						{criteria.map((item) => (
-							<li key={item.index} className="flex items-start gap-2.5">
-								<input type="checkbox" checked={item.checked} disabled className="checkbox mt-0.5 shrink-0" />
-								<span className={item.checked ? "text-ink-2 line-through" : ""}>{item.text}</span>
-							</li>
-						))}
-					</ul>
-				</section>
-			)}
-			<TaskSectionBlock title={t("taskDetails.implementationPlan")} source={task.implementationPlan} theme={theme} />
-			<TaskSectionBlock title={t("taskDetails.implementationNotes")} source={task.implementationNotes} theme={theme} />
-			<TaskSectionBlock title={t("taskDetails.finalSummary")} source={task.finalSummary} theme={theme} />
+			<DecisionContent content={content} />
 		</div>
 	);
 }
@@ -189,13 +109,11 @@ function InspectPanelHeader({
 }
 
 export interface RecordInspectPanelProps {
-	tasks?: readonly Task[];
 	docs?: readonly Document[];
 	decisions?: readonly Decision[];
 }
 
 export default function RecordInspectPanel({
-	tasks = [],
 	docs = [],
 	decisions = [],
 }: RecordInspectPanelProps) {
@@ -203,17 +121,18 @@ export default function RecordInspectPanel({
 	const navigate = useNavigate();
 	const { theme } = useTheme();
 	const { t, locale } = useI18n();
-	const { apiClient, projectId, workspaceRecords } = useBrowserAccess();
+	const { apiClient } = useBrowserAccess();
 	const indices = useRecordLinkIndices();
 
-	const active: ActivePanelRecord | null = readActivePanelRecord(addressBarLocation);
-	const isOverlay = Boolean(active?.overlay);
+	const panel = readActivePanelRecord(addressBarLocation);
+	const active = panel?.kind === "task" ? null : panel;
+	const activeOverlay = active?.overlay ? active : null;
+	const isOverlay = activeOverlay !== null;
 	const panelNav = readPanelNavigationState(addressBarLocation.state);
 	const previousItem = panelNav.panelStack?.at(-1);
 
 	const [loadedDoc, setLoadedDoc] = useState<Document | null>(null);
 	const [loadedDecision, setLoadedDecision] = useState<Decision | null>(null);
-	const [loadedTask, setLoadedTask] = useState<Task | null>(null);
 	const [error, setError] = useState("");
 
 	const panelRef = useRef<HTMLElement | null>(null);
@@ -231,19 +150,12 @@ export default function RecordInspectPanel({
 		return decisions.find((item) => decisionIdKey(item.id) === key) ?? null;
 	}, [active, decisions]);
 
-	const fallbackTask = useMemo(() => {
-		if (active?.kind !== "task" || !active.overlay) return null;
-		const key = canonicalTaskId(active.id);
-		return tasks.find((item) => canonicalTaskId(item.id) === key) ?? null;
-	}, [active, tasks]);
-
 	useEffect(() => {
 		if (!active || !active.overlay) return;
 		let cancelled = false;
 		setError("");
 		setLoadedDoc(null);
 		setLoadedDecision(null);
-		setLoadedTask(null);
 
 		const onFailure = (hasFallback: boolean) => (err: unknown) => {
 			if (!cancelled && !hasFallback) {
@@ -265,19 +177,12 @@ export default function RecordInspectPanel({
 					if (!cancelled) setLoadedDecision(detail);
 				})
 				.catch(onFailure(Boolean(fallbackDecision)));
-		} else if (active.kind === "task") {
-			void apiClient
-				.fetchTask(active.id)
-				.then((detail) => {
-					if (!cancelled) setLoadedTask(detail);
-				})
-				.catch(onFailure(Boolean(fallbackTask)));
 		}
 
 		return () => {
 			cancelled = true;
 		};
-	}, [active?.id, active?.kind, active?.overlay, apiClient, fallbackDecision, fallbackDoc, fallbackTask]);
+	}, [active?.id, active?.kind, active?.overlay, apiClient, fallbackDecision, fallbackDoc]);
 
 	useLayoutEffect(() => {
 		if (!isOverlay) return;
@@ -287,15 +192,22 @@ export default function RecordInspectPanel({
 		}
 	}, [active?.id, active?.kind, isOverlay]);
 
-	if (!active || !active.overlay) return null;
+	const shown = useLatestDefined(activeOverlay && {
+		active: activeOverlay,
+		doc: activeOverlay.kind === "doc" && loadedDoc && documentIdKey(loadedDoc.id) === documentIdKey(activeOverlay.id)
+			? loadedDoc : fallbackDoc,
+		decision: activeOverlay.kind === "decision" && loadedDecision && decisionIdKey(loadedDecision.id) === decisionIdKey(activeOverlay.id)
+			? loadedDecision : fallbackDecision,
+		error,
+	});
+	if (!shown) return null;
+	const { active: shownActive, doc: docRecord, decision: decisionRecord } = shown;
 
-	const resolvedLink = resolveRecordFromIndices(active.id, indices, projectId, workspaceRecords);
-	const docRecord = loadedDoc ?? fallbackDoc;
-	const decisionRecord = loadedDecision ?? fallbackDecision;
-	const taskRecord = loadedTask ?? fallbackTask;
+	const resolvedLink = resolveRecordFromIndices(shownActive.id, indices);
 	const toolbarLabels = getEditorToolbarLabels(locale);
 
 	function handleClose() {
+		if (readTaskRouteState(addressBarLocation.state).returnToTask) return navigate(-1);
 		const closeNav = buildCloseOverlayPanelNavigation(addressBarLocation);
 		navigate(closeNav.to, { state: closeNav.state, replace: true });
 	}
@@ -305,59 +217,47 @@ export default function RecordInspectPanel({
 		if (popNav) navigate(popNav.to, { state: popNav.state, replace: true });
 	}
 
-	const panelBody = error ? (
+	const panelBody = shown.error ? (
 		<p role="alert" className="rounded-control border border-blocked bg-blocked-bg p-3 text-sm text-blocked">
-			{error}
+			{shown.error}
 		</p>
-	) : active.kind === "doc" && docRecord ? (
+	) : shownActive.kind === "doc" && docRecord ? (
 		<DocumentPanelContent doc={docRecord} theme={theme} />
-	) : active.kind === "decision" && decisionRecord ? (
-		<DecisionPanelContent decision={decisionRecord} theme={theme} />
-	) : active.kind === "task" && taskRecord ? (
-		<TaskPanelContent task={taskRecord} theme={theme} />
+	) : shownActive.kind === "decision" && decisionRecord ? (
+		<DecisionPanelContent decision={decisionRecord} />
 	) : (
 		<p className="text-sm text-ink-3">{t("common.loading")}</p>
 	);
 
 	return (
-		<div className="absolute inset-0 z-30 isolate bg-black/[0.04] dark:bg-black/35">
-			<button
-				type="button"
-				tabIndex={-1}
-				aria-hidden="true"
-				onMouseDown={(event) => event.preventDefault()}
-				onClick={handleClose}
-				className="absolute inset-0"
+		<Drawer
+			open={isOverlay}
+			onClose={handleClose}
+			label={shownActive.id}
+			as="article"
+			position="absolute"
+			panelRef={panelRef}
+			backdropClassName="bg-black/[0.04] dark:bg-black/35"
+			panelClassName="ml-auto w-full bg-surface sm:w-[clamp(32rem,56%,44rem)] sm:max-w-full sm:rounded-tl-panel sm:border-l sm:border-line sm:shadow-xl"
+		>
+			<InspectPanelHeader
+				recordId={shownActive.id}
+				backLabel={previousItem ? toolbarLabels.backTo(previousItem.id) : undefined}
+				expandHref={resolvedLink?.href}
+				expandLabel={t("taskDetails.expand")}
+				closeLabel={t("common.close")}
+				onBack={handleBack}
+				onClose={handleClose}
 			/>
-			<article
-				ref={panelRef}
-				tabIndex={-1}
-				aria-label={active.id}
-				onKeyDown={(event) => {
-					if (event.key !== "Escape" || event.defaultPrevented) return;
-					event.preventDefault();
-					event.stopPropagation();
-					handleClose();
-				}}
-				className="relative ml-auto flex h-full w-full flex-col bg-surface outline-none sm:w-[clamp(32rem,56%,44rem)] sm:max-w-full sm:rounded-tl-panel sm:border-l sm:border-line sm:shadow-xl"
+			<div
+				ref={bodyRef}
+				data-panel-scroll-body="true"
+				className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pt-6 pb-10 sm:px-6"
 			>
-				<InspectPanelHeader
-					recordId={active.id}
-					backLabel={previousItem ? toolbarLabels.backTo(previousItem.id) : undefined}
-					expandHref={resolvedLink?.href}
-					expandLabel={t("taskDetails.expand")}
-					closeLabel={t("common.close")}
-					onBack={handleBack}
-					onClose={handleClose}
-				/>
-				<div
-					ref={bodyRef}
-					data-panel-scroll-body="true"
-					className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pt-6 pb-10 sm:px-6"
-				>
+				<div key={`${shownActive.kind}:${shownActive.id}`} className="ui-panel-swap">
 					{panelBody}
 				</div>
-			</article>
-		</div>
+			</div>
+		</Drawer>
 	);
 }

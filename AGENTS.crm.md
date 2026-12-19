@@ -9,7 +9,8 @@
 
 ## Number and Publish Releases
 
-- Display versions as `<upstream-version>-С<revision>`, where `С` is Cyrillic (U+0421) and the revision is a positive integer. For example, `1.57.4-С1` is the first extension release on base `1.57.4`; `1.57.4-С2` is the next one on that base. Restart at `1` when the upstream base changes. Never reuse a released version or move its tag.
+- For an upstream sync, read `<upstream-version>` from `package.json.version` at the target upstream commit. Include that version and the full upstream commit SHA in the sync PR.
+- Display versions as `<upstream-version>-С<revision>`, where `С` is Cyrillic (U+0421). Increment the revision for each release on the same package version, even if the upstream SHA changes. Start at `С1` for a new package version. For example, upstream `9560b3b6` has version `1.57.4`, so `1.57.4-С7` is followed by `1.57.4-С8` (ASCII tag `workcrm-1.57.4-c8`). Never reuse a released version or move its tag.
 - For new GitHub releases, use only the displayed version as the title (for example, `1.57.4-С8`), without the `WorkCRM` prefix. Do not rename published releases.
 - Keep `package.json`'s `version` at the upstream base, and set `backlogForkSuffix` to the corresponding `С` and revision. The displayed fork version is not an npm SemVer version. Use an ASCII GitHub tag `workcrm-<upstream-version>-c<revision>`; do not use a `v` tag or invoke the upstream npm release workflow.
 - Release from a verified commit in the fork's `main`. Run the packaging smoke check and attach the standalone Windows x64 binary as `backlog-windows-x64.exe`. Verify that the exact public download works without credentials and matches the local SHA-256. A direct download URL is specific to its tag; removing the asset breaks consumers pinned to that URL.

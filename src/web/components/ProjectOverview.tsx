@@ -1,6 +1,6 @@
 import { type MouseEvent, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { computeProjectOverview, type ProjectOverview as ProjectOverviewModel } from "../../core/overview";
+import { computeProjectOverview, countWaiting, type ProjectOverview as ProjectOverviewModel } from "../../core/overview";
 import type { Decision } from "../../types";
 import { useBrowserAccess } from "../contexts/BrowserAccessContext";
 import { useI18n } from "../contexts/I18nContext";
@@ -26,7 +26,7 @@ import { NewButton, PageHeader } from "./PageHeader";
 import { ReleaseActivityChart } from "./ReleaseActivityChart";
 import { SuccessToast } from "./SuccessToast";
 import TaskLink from "./TaskLink";
-import { ArchiveBoxIcon, Button } from "./ui";
+import { ArchiveBoxIcon, Button, Collapsible } from "./ui";
 
 const OVERVIEW_UP_NEXT_LIMIT = 5;
 const OVERVIEW_COMPLETED_LIMIT = 5;
@@ -118,9 +118,9 @@ function ProjectWaitingSection({
 	const createdLabel = t("common.created").toLowerCase();
 
 	const draftRows = visibleDrafts.map((draft, index) => (
-		<Link
+		<TaskLink
 			key={draft.id}
-			to={APP_PAGES.drafts.path}
+			task={draft}
 			className="overview-waiting overview-waiting--single focus-ring"
 		>
 			<WaitingCells
@@ -139,10 +139,10 @@ function ProjectWaitingSection({
 				dateFormat={dateFormat}
 				action={t("overview.open")}
 			/>
-		</Link>
+		</TaskLink>
 	));
 
-	const waitingCount = questionRows.length + decisionRows.length + draftCount;
+	const waitingCount = countWaiting(questionRows.length, decisionRows.length, draftCount);
 
 	return (
 		<section className="flex flex-col gap-2">
@@ -160,7 +160,7 @@ function ProjectWaitingSection({
 								collapsed={draftsCollapsed}
 								onToggle={toggleDraftsCollapsed}
 							/>
-							{!draftsCollapsed && draftRows}
+							<Collapsible open={!draftsCollapsed}>{draftRows}</Collapsible>
 						</>
 					)}
 				</div>
@@ -380,18 +380,16 @@ export default function ProjectOverview({
 				</div>
 			)}
 
-			{reviewDecision && (
-				<DecisionReviewDrawer
-					decision={reviewDecision}
-					dateFormat={effectiveDateFormat}
-					onClose={() => setReviewDecision(null)}
-					onResolved={() => {
-						setReviewDecision(null);
-						setLocalRevision((n) => n + 1);
-						void onRefreshData();
-					}}
-				/>
-			)}
+			<DecisionReviewDrawer
+				decision={reviewDecision}
+				dateFormat={effectiveDateFormat}
+				onClose={() => setReviewDecision(null)}
+				onResolved={() => {
+					setReviewDecision(null);
+					setLocalRevision((n) => n + 1);
+					void onRefreshData();
+				}}
+			/>
 
 			{canWrite && (
 				<CleanupModal

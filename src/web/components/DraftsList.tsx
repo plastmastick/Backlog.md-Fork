@@ -5,7 +5,8 @@ import { sortTasks } from "../../utils/task-sorting.ts";
 import { useBrowserAccess } from "../contexts/BrowserAccessContext";
 import { useI18n } from "../contexts/I18nContext";
 import { useBoardProjects } from "../contexts/ProjectContext";
-import { readMovedFailureState } from "../lib/api";
+import type { ReportDependencyCleanup } from "../hooks/useDependencyCleanupNotice";
+import { isCompletionConflict, readMovedFailureState, type RecordVacancyResponse } from "../lib/api";
 import { APP_PAGES, localizedAppPage } from "../lib/app-pages";
 import { taskLinkLabel } from "../lib/task-links.ts";
 import BoardProjectSelect from "./BoardProjectSelect";
@@ -27,13 +28,21 @@ interface DraftsListProps {
 	/** The configured priorities, highest first. */
 	priorities?: string[];
 	dateFormat?: string;
+	/** Reports the records that lost a link to a deleted draft, and those that keep one. */
+	onDependencyCleanup: ReportDependencyCleanup;
 }
 
 /**
  * The Drafts page: active and archived drafts in the look of Tasks list rows, in the order `backlog draft list` prints
  * them (priority, then ID). Active drafts offer Promote to task; archived drafts offer Restore and Delete.
  */
-export default function DraftsList({ onNewDraft, statuses, priorities, dateFormat }: DraftsListProps) {
+export default function DraftsList({
+	onNewDraft,
+	statuses,
+	priorities,
+	dateFormat,
+	onDependencyCleanup,
+}: DraftsListProps) {
 	const { apiClient, canWrite } = useBrowserAccess();
 	const { t } = useI18n();
 	const openDraft = useOpenTask();
@@ -85,8 +94,15 @@ export default function DraftsList({ onNewDraft, statuses, priorities, dateForma
 		setIsMutating(true);
 		setMutationError(null);
 		try {
-			if (projectKey === undefined) await apiClient.promoteDraft(draft.id);
-			else await apiClient.promoteDraft(draft.id, projectKey);
+			let result: RecordVacancyResponse;
+			try {
+				result = projectKey === undefined ? await apiClient.promoteDraft(draft.id) : await apiClient.promoteDraft(draft.id, projectKey);
+			} catch (error) {
+				if (!isCompletionConflict(error)) throw error;
+				if (!window.confirm(t("taskDetails.confirmIncomplete"))) return;
+				result = await apiClient.promoteDraft(draft.id, projectKey, true);
+			}
+			onDependencyCleanup(draft.id, result);
 			await loadDrafts();
 			focusNeighborAfterRemoval(draft.id);
 		} catch (error) {
@@ -133,7 +149,7 @@ export default function DraftsList({ onNewDraft, statuses, priorities, dateForma
 		setMutationError(null);
 		try {
 			try {
-				await apiClient.deleteDraft(draft.id);
+				onDependencyCleanup(draft.id, await apiClient.deleteDraft(draft.id));
 			} catch (error) {
 				if (!readMovedFailureState(error, "deleteState")) {
 					setMutationError(error instanceof Error ? error.message : String(error));

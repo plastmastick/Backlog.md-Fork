@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { type Document, isCollection, isMap, isNode, isScalar, parseDocument, visit } from "yaml";
+import { CRM_VISIBILITY } from "../core/config-schema.ts";
 import type { BacklogConfig } from "../types/index.ts";
 
 function commentsIn(value: unknown): string {
@@ -46,12 +47,16 @@ export function serializeConfig(config: BacklogConfig, original: string | undefi
 		filesystem_only: config.filesystemOnly,
 		zero_padded_ids: config.zeroPaddedIds,
 		bypass_git_hooks: config.bypassGitHooks,
+		auto_assign_document_ids: config.autoAssignDocumentIds,
 		check_active_branches: config.checkActiveBranches,
 		active_branch_days: config.activeBranchDays,
 		onStatusChange: config.onStatusChange || undefined,
 		task_prefix: config.prefixes?.task || undefined,
 		backlog_directory: config.backlogDirectory || undefined,
 	};
+	for (const [key, field] of Object.entries(CRM_VISIBILITY)) {
+		if (typeof config[field] === "boolean") values[key] = config[field];
+	}
 	try {
 		const document: Document = parseDocument(original ?? "", { uniqueKeys: false });
 		if (document.errors.length) throw document.errors[0];

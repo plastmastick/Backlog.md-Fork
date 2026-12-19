@@ -1,3 +1,4 @@
+import { useLinkExitGuard } from "../hooks/useLinkExitGuard";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link, Navigate, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { resolveDocumentCapabilities } from "../../core/record-lifecycle";
@@ -8,6 +9,7 @@ import { useBrowserAccess } from "../contexts/BrowserAccessContext";
 import { useI18n } from "../contexts/I18nContext";
 import { useTheme } from "../contexts/ThemeContext";
 import { useWorkspace } from "../contexts/WorkspaceContext";
+import type { ReportDependencyCleanup } from "../hooks/useDependencyCleanupNotice";
 import { ApiError, type DocumentWithDetail, isAmbiguousIdConflict } from "../lib/api";
 import { APP_PAGES, localizedAppPage } from "../lib/app-pages";
 import { projectPageBase } from "../lib/workspace";
@@ -35,11 +37,13 @@ import {
 import RecordReadActions from "./RecordReadActions";
 import StoredDate from "./StoredDate";
 import { SuccessToast } from "./SuccessToast";
-import { PRIMARY_BUTTON, SECONDARY_BUTTON } from "./TaskPageLayout";
+import { SECONDARY_BUTTON } from "./TaskPageLayout";
+import { Button } from "./ui";
 
 interface DocumentationDetailProps {
 	refreshVersion: number;
 	onRefreshData: () => Promise<void>;
+	onDependencyCleanup: ReportDependencyCleanup;
 	dateFormat?: string;
 	availableLabels?: string[];
 }
@@ -81,6 +85,7 @@ export default function DocumentationDetail(props: DocumentationDetailProps) {
 		identity ? sessionKey : null,
 		props.onRefreshData,
 		() => setReloadCounter((count) => count + 1),
+		props.onDependencyCleanup,
 	);
 	if (path !== null && !identity) {
 		return (
@@ -215,11 +220,23 @@ function DocumentSession({
 	}, [savedTitle]);
 
 	const title = changes?.title ?? record?.title ?? "";
+	const trimmedTitle = title.trim();
 	const folder = record?.kind === "file" ? "" : getDocumentSubPathFromRelativePath(record?.path);
 	const content = changes?.content ?? record?.rawContent ?? "";
 	const labels = creating ? newLabels : (record?.labels ?? []);
 	const id = record ? documentKey(record) : creating ? t("docs.newDoc") : identity;
 	const editingPath = changes?.path ?? folder;
+
+	const input: DocumentChanges = {};
+	if (changes?.title !== undefined && trimmedTitle !== (record?.title ?? "")) input.title = trimmedTitle;
+	if (changes?.content !== undefined && content !== (record?.rawContent ?? "")) {
+		if (!creating && !content.trim()) input.clearContent = true;
+		else input.content = content;
+	}
+	if (changes?.path !== undefined && editingPath.trim() !== folder) input.path = editingPath.trim();
+	const dirty = editing && (Object.keys(input).length > 0 || (creating && newLabels.length > 0));
+	const mayDiscard = () => !dirty || window.confirm(t("taskDetails.discardUnsaved"));
+	useLinkExitGuard(mayDiscard);
 
 	async function write(input: DocumentChanges, finishEditing: boolean) {
 		if (!writable || writing.current || (!record && !creating)) return;
@@ -229,7 +246,7 @@ function DocumentSession({
 		try {
 			const updated = creating
 				? await apiClient.createDoc({
-						title: title.trim(),
+						title: trimmedTitle,
 						path: editingPath.trim(),
 						content,
 						...(newLabels.length > 0 && { labels: newLabels }),
@@ -260,19 +277,16 @@ function DocumentSession({
 	}
 
 	function saveText() {
-		if (!title.trim()) {
+		if (!trimmedTitle) {
 			setSaveError(t("docs.titleRequired"));
 			return;
 		}
-		const input: DocumentChanges = {};
-		if (changes?.title !== undefined && title.trim() !== record?.title) input.title = title.trim();
-		if (changes?.content !== undefined && content !== record?.rawContent) input.content = content;
-		if (changes?.path !== undefined && editingPath.trim() !== folder) input.path = editingPath.trim();
 		if (!creating && Object.keys(input).length === 0) {
 			setChanges(null);
 			setSaveError("");
 			return;
 		}
+		if (input.clearContent && !window.confirm(t("docs.confirmClearContent"))) return;
 		void write(input, true);
 	}
 
@@ -391,21 +405,21 @@ function DocumentSession({
 
 	const actions = editing ? (
 		<>
-			<button
-				type="button"
-				className={SECONDARY_BUTTON}
+			<Button
+				variant="secondary"
 				disabled={busy}
 				onClick={() => {
+					if (!mayDiscard()) return;
 					setSaveError("");
 					if (creating) navigate(APP_PAGES.documents.path);
 					else setChanges(null);
 				}}
 			>
 				{t("common.cancel")}
-			</button>
-			<button type="button" className={PRIMARY_BUTTON} disabled={busy} onClick={saveText}>
+			</Button>
+			<Button variant="primary" loading={busy} disabled={!trimmedTitle} onClick={saveText}>
 				{creating ? t("common.create") : t("common.save")}
-			</button>
+			</Button>
 		</>
 	) : capabilities && (capabilities.canRestore || capabilities.canDelete) ? (
 		<ArchivedRecordActions
@@ -418,9 +432,9 @@ function DocumentSession({
 	) : writable && record ? (
 		<>
 			{capabilities?.canAdopt && record.kind === "file" && (
-				<button type="button" className={SECONDARY_BUTTON} disabled={busy} onClick={() => void adoptCurrentFile()}>
+				<Button variant="secondary" loading={busy} onClick={() => void adoptCurrentFile()}>
 					{t("docs.adoptFile")}
-				</button>
+				</Button>
 			)}
 			<RecordReadActions
 				onEdit={() => setChanges({})}
@@ -516,6 +530,7 @@ function DocumentSession({
 				)}
 			{editing ? (
 				<RecordTitleField
+					autoFocus={creating}
 					value={title}
 					placeholder={t("docs.titlePlaceholder")}
 					onChange={(value) => setChanges({ ...changes, title: value })}

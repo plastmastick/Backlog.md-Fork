@@ -1,3 +1,4 @@
+import { flushSync } from "react-dom";
 import {
 	type ComponentProps,
 	Fragment,
@@ -19,7 +20,7 @@ import { useWorkspace } from "../contexts/WorkspaceContext";
 import { type ProjectAnswer, useProjectSearches } from "../hooks/useProjectSearches";
 import type { TranslationKey } from "../i18n";
 import { APP_PAGES } from "../lib/app-pages";
-import { projectPageBase, projectTasksPage } from "../lib/workspace";
+import { projectPageBase, projectTasksPage, recordPageBase } from "../lib/workspace";
 import type { WorkspaceProjectView } from "../lib/workspace-overview";
 import { parseSearchCommandQuery } from "../utils/search-command-query";
 import { createRecordUrlPath, createUrlPath, documentUrlPath } from "../utils/urlHelpers";
@@ -94,12 +95,8 @@ interface ResultGroup {
 	owner?: GroupOwner;
 	/** The statuses of the results' project in workflow order, for the status marks of its tasks. */
 	statuses: string[];
-	/**
-	 * Set for the results of a project other than the open one: the base of that project's pages, "/projects/<key>".
-	 * Its results are plain links under it, which load that project's pages. Not set for the open project's results,
-	 * which open in this page's app, as all results do without a workspace.
-	 */
-	otherProjectBase?: string;
+	/** Results outside this router load the task or record page of their owning project. */
+	otherProjectId?: string;
 	results: SearchResult[];
 }
 
@@ -127,6 +124,8 @@ export function SearchIcon() {
 }
 
 interface SearchDialogProps {
+	/** Controls whether the search dialog is open, enabling smooth enter and exit animations via Modal. */
+	isOpen?: boolean;
 	/** The search text. The sidebar keeps it while the dialog is closed, so search opens again on the last search. */
 	query: string;
 	onQueryChange: (query: string) => void;
@@ -150,7 +149,14 @@ interface SearchDialogProps {
  * every project at once, each with its own search (useProjectSearches): the other projects whose names match come
  * first, then the results grouped by project, the open project first, and last the projects that were not searched.
  */
-export default function SearchDialog({ query, onQueryChange, statuses, tasksPath, onClose }: SearchDialogProps) {
+export default function SearchDialog({
+	isOpen = true,
+	query,
+	onQueryChange,
+	statuses,
+	tasksPath,
+	onClose,
+}: SearchDialogProps) {
 	const { apiClient } = useBrowserAccess();
 	const { t } = useI18n();
 	const workspace = useWorkspace();
@@ -159,7 +165,7 @@ export default function SearchDialog({ query, onQueryChange, statuses, tasksPath
 	// The workspace's projects as a search starts. The list changes as each project's counts arrive, and that must not
 	// start another search, so the search reads it here instead of depending on it.
 	const workspaceProjects = useRef<WorkspaceProjectView[]>([]);
-	workspaceProjects.current = workspace?.projects ?? [];
+	workspaceProjects.current = workspace?.projectsWithRoot ?? [];
 	const fieldRef = useRef<HTMLInputElement>(null);
 	const chosenRef = useRef<HTMLAnchorElement>(null);
 	const listboxId = useId();
@@ -179,12 +185,14 @@ export default function SearchDialog({ query, onQueryChange, statuses, tasksPath
 
 	// The dialog opens on the last search with its text selected, so typing starts a new search.
 	useEffect(() => {
+		if (!isOpen) return;
+		openingText.current = query.trim();
 		fieldRef.current?.select();
-	}, []);
+	}, [isOpen]);
 
 	// The search runs when typing pauses, and at once for the last search the dialog opens on. Newer text cancels it.
 	useEffect(() => {
-		if (!text) return;
+		if (!isOpen || !text) return;
 		let cancelled = false;
 		const pause = text === openingText.current ? 0 : TYPING_PAUSE_MS;
 		const timer = setTimeout(async () => {
@@ -207,7 +215,7 @@ export default function SearchDialog({ query, onQueryChange, statuses, tasksPath
 			cancelled = true;
 			clearTimeout(timer);
 		};
-	}, [apiClient, inWorkspace, searchProjects, text]);
+	}, [apiClient, inWorkspace, isOpen, searchProjects, text]);
 
 	// An Enter pressed while the text was being searched opens that text's first choice once its answer lands, and
 	// nothing when the search found nothing.
@@ -278,11 +286,11 @@ export default function SearchDialog({ query, onQueryChange, statuses, tasksPath
 	// what opened search before App mounts the task page, which gives focus back there when it closes. A click that
 	// opens a new tab or window, with a modifier key or another button, leaves the dialog open.
 	const closeWhenOpeningHere = (event: MouseEvent) => {
-		if (event.button === 0 && !(event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)) onClose();
+		if (event.button === 0 && !(event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)) flushSync(onClose);
 	};
 
 	return (
-		<Modal isOpen onClose={onClose} title={t("search.title")} initialFocusRef={fieldRef} placement="top">
+		<Modal isOpen={isOpen} onClose={onClose} title={t("search.title")} initialFocusRef={fieldRef} placement="top">
 			<label className="flex h-8 shrink-0 items-center gap-2 rounded-control border border-line bg-surface px-2.5 text-ink-3 focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-accent-strong">
 				<SearchIcon />
 				<input
@@ -348,12 +356,12 @@ function searchFailed(answer: SearchAnswer | "failed"): boolean {
 function groupsOf(
 	answer: SearchAnswer,
 	statuses: string[],
-	workspace: { projects: WorkspaceProjectView[]; selectedId?: string } | null,
+	workspace: { projectsWithRoot: WorkspaceProjectView[]; selectedId?: string } | null,
 ): { groups: ResultGroup[]; notSearched: NotSearched[] } {
 	if ("results" in answer) {
 		return { groups: answer.results.length > 0 ? [{ statuses, results: answer.results }] : [], notSearched: [] };
 	}
-	return workspaceGroups(answer.projects, workspace?.projects ?? [], workspace?.selectedId);
+	return workspaceGroups(answer.projects, workspace?.projectsWithRoot ?? [], workspace?.selectedId);
 }
 
 /**
@@ -381,7 +389,7 @@ function workspaceGroups(
 			groups.push({
 				owner,
 				statuses: answer.statuses,
-				otherProjectBase: answer.projectId === openProjectId ? undefined : projectPageBase(answer.projectId),
+				otherProjectId: answer.projectId === openProjectId ? undefined : answer.projectId,
 				results: answer.results,
 			});
 		}
@@ -561,7 +569,7 @@ function SearchResultList({
 											key={position}
 											result={result}
 											statuses={group.statuses}
-											otherProjectBase={group.otherProjectBase}
+											otherProjectId={group.otherProjectId}
 											tasksPath={tasksPath}
 											idWidth={idWidth}
 											linkProps={linkPropsAt(position)}
@@ -624,8 +632,8 @@ interface ResultOptionProps {
 	result: SearchResult;
 	/** The statuses of the result's project, for the status mark of a task. */
 	statuses: string[];
-	/** The base of another project's pages, when the result is one of its records; see ResultGroup. */
-	otherProjectBase?: string;
+	/** The key of another project, when the result is one of its records; see ResultGroup. */
+	otherProjectId?: string;
 	tasksPath: string;
 	/** The width of the ID, the same for every result, so the titles line up. */
 	idWidth: string;
@@ -639,7 +647,7 @@ interface ResultOptionProps {
  * Link to its page. A result of another project is a plain link that loads its page, as the sidebar's rows for other
  * projects do: that project's pages have a router of their own.
  */
-function ResultOption({ result, statuses, otherProjectBase, tasksPath, idWidth, linkProps }: ResultOptionProps) {
+function ResultOption({ result, statuses, otherProjectId, tasksPath, idWidth, linkProps }: ResultOptionProps) {
 	const recordId = recordIdOf(result);
 	const content = (
 		<>
@@ -654,9 +662,10 @@ function ResultOption({ result, statuses, otherProjectBase, tasksPath, idWidth, 
 			<span className="min-w-0 flex-1 wrap-anywhere">{titleOf(result)}</span>
 		</>
 	);
-	if (otherProjectBase) {
+	if (otherProjectId) {
+		const base = result.type === "task" ? projectPageBase(otherProjectId) : recordPageBase(otherProjectId);
 		return (
-			<a href={otherProjectBase + pagePathOf(result, tasksPath)} {...linkProps}>
+			<a href={base + pagePathOf(result, tasksPath)} {...linkProps}>
 				{content}
 			</a>
 		);

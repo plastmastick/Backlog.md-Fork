@@ -29,13 +29,6 @@ const INITIAL_ADVANCED_CONFIG: AdvancedInitConfig = {
 	autoOpenBrowser: DEFAULT_INIT_CONFIG.autoOpenBrowser,
 };
 
-function inferProjectNameFromPath(projectPath?: string | null): string {
-	if (!projectPath) return "";
-	const cleaned = projectPath.replace(/[\\/]+$/g, "");
-	const segments = cleaned.split(/[\\/]/).filter(Boolean);
-	return segments[segments.length - 1] ?? "";
-}
-
 function normalizeRelativeBacklogDirectory(value: string): string | null {
 	const trimmed = value.trim();
 	if (!trimmed) return null;
@@ -59,7 +52,6 @@ const InitializationScreen: React.FC<InitializationScreenProps> = ({ onInitializ
 	const [backlogDirectorySource, setBacklogDirectorySource] = useState<BacklogDirectoryChoice>("backlog");
 	const [backlogDirectory, setBacklogDirectory] = useState("backlog");
 	const [configLocation, setConfigLocation] = useState<ConfigLocationChoice>("folder");
-	const [rootConfigPath, setRootConfigPath] = useState<string | null>(null);
 	const [advancedConfig, setAdvancedConfig] = useState<AdvancedInitConfig>(INITIAL_ADVANCED_CONFIG);
 
 	const [isInitializing, setIsInitializing] = useState(false);
@@ -72,13 +64,9 @@ const InitializationScreen: React.FC<InitializationScreenProps> = ({ onInitializ
 				const status = await apiClient.checkStatus();
 				if (!active || status.initialized) return;
 				setProjectPath(status.projectPath || null);
-				if (!userEditedProjectName.current) {
-					const suggestedName = inferProjectNameFromPath(status.projectPath);
-					if (suggestedName) setProjectName(suggestedName);
-				}
+				if (!userEditedProjectName.current) setProjectName(status.defaultProjectName);
 				const suggestedSource = status.backlogDirectorySource ?? "backlog";
 				const suggestedDirectory = status.backlogDirectory ?? "backlog";
-				setRootConfigPath(status.rootConfigPath ?? null);
 				setBacklogDirectorySource(suggestedSource);
 				setBacklogDirectory(suggestedDirectory);
 				setConfigLocation(status.configLocation ?? (suggestedSource === "custom" ? "root" : "folder"));
@@ -95,7 +83,6 @@ const InitializationScreen: React.FC<InitializationScreenProps> = ({ onInitializ
 	const handleDirectorySourceChange = (choice: BacklogDirectoryChoice) => {
 		setBacklogDirectorySource(choice);
 		if (choice !== "custom") setBacklogDirectory(choice);
-		if (choice === "custom") setConfigLocation("root");
 	};
 
 	const isCustomDirValid =
@@ -123,7 +110,7 @@ const InitializationScreen: React.FC<InitializationScreenProps> = ({ onInitializ
 				projectName: projectName.trim(),
 				backlogDirectory: normalizedBacklogDirectory,
 				backlogDirectorySource,
-				configLocation,
+				configLocation: backlogDirectorySource === "custom" ? "root" : configLocation,
 				advancedConfig: isAdvancedCustomized
 					? {
 							...advancedConfig,
@@ -148,6 +135,39 @@ const InitializationScreen: React.FC<InitializationScreenProps> = ({ onInitializ
 	const toggleAdvanced = () => setShowAdvanced((open) => !open);
 
 	const submitLabel = isInitializing ? t("init.initializing") : t("init.initializeProject");
+
+	const projectFields = (
+		<div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(10rem,1fr)]">
+			<div className="space-y-1.5">
+				<label htmlFor="initProjectName" className="block text-[13px] font-medium text-ink-2">
+					{t("init.projectNameHeading")}
+				</label>
+				<input
+					id="initProjectName"
+					type="text"
+					value={projectName}
+					onChange={handleProjectNameChange}
+					placeholder={t("init.projectNamePlaceholder")}
+					className={INPUT_FIELD}
+					autoFocus
+				/>
+			</div>
+			<div className="space-y-1">
+				<label htmlFor="initTaskPrefix" className="block text-[13px] font-medium text-ink-2">
+					{t("init.taskPrefix")}
+				</label>
+				<input
+					id="initTaskPrefix"
+					type="text"
+					value={advancedConfig.taskPrefix}
+					onChange={(e) => setAdvancedConfig({ ...advancedConfig, taskPrefix: e.target.value.replace(/[^a-zA-Z]/g, "") })}
+					placeholder="task"
+					className={`${INPUT_FIELD} w-28 font-mono text-xs`}
+				/>
+				<p className="text-[11.5px] text-ink-3">{t("init.taskPrefixDesc")}</p>
+			</div>
+		</div>
+	);
 
 	return (
 		<div className="flex min-h-screen flex-col items-center justify-center bg-paper px-4 py-8 transition-colors duration-200">
@@ -182,20 +202,7 @@ const InitializationScreen: React.FC<InitializationScreenProps> = ({ onInitializ
 						</div>
 					)}
 
-					<div className="space-y-1.5">
-						<label htmlFor="initProjectName" className="block text-[13px] font-medium text-ink-2">
-							{t("init.projectNameHeading")}
-						</label>
-						<input
-							id="initProjectName"
-							type="text"
-							value={projectName}
-							onChange={handleProjectNameChange}
-							placeholder={t("init.projectNamePlaceholder")}
-							className={INPUT_FIELD}
-							autoFocus
-						/>
-					</div>
+					{projectFields}
 
 					<InitializationAdvancedSettings
 						isOpen={showAdvanced}
@@ -206,13 +213,12 @@ const InitializationScreen: React.FC<InitializationScreenProps> = ({ onInitializ
 						onBacklogDirectoryChange={setBacklogDirectory}
 						configLocation={configLocation}
 						onConfigLocationChange={setConfigLocation}
-						rootConfigPath={rootConfigPath}
 						advancedConfig={advancedConfig}
 						onAdvancedConfigChange={setAdvancedConfig}
 					/>
 
 					<div className="flex items-center justify-end border-t border-line-soft pt-4">
-						<Button type="submit" variant="primary" disabled={!canSubmit}>
+						<Button type="submit" variant="primary" loading={isInitializing} disabled={!canSubmit}>
 							{submitLabel}
 						</Button>
 					</div>

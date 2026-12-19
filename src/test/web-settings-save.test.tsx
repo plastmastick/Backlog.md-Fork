@@ -108,6 +108,46 @@ function field<Field extends HTMLElement = HTMLInputElement>(selector: string) {
 	return result;
 }
 
+it("only sends explicitly changed CRM flags and localizes the section", async () => {
+	const writes = serveConfig({ initial: { ...config, webShowUsers: false, webShowTracker: true, webShowReleases: true, webShowStageDurations: true } });
+	const page = await renderSettings({ languageTest: true });
+	expect(page.textContent).toContain("CRM extensions");
+	expect(field("#webShowUsers").checked).toBe(false);
+	await act(async () => field("#webShowUsers").click());
+	await act(async () => field("#webShowReleases").click());
+	await act(async () => field("#webShowReleases").click());
+	jest.useFakeTimers();
+	await act(async () => button("Save").click());
+	expect(Object.entries(writes[0] ?? {}).filter(([key]) => key.startsWith("webShow"))).toEqual([["webShowUsers", true]]);
+	await act(async () => jest.runAllTimers());
+	await act(async () => button("Switch to RU").click());
+	expect(page.textContent).toContain("Расширения CRM");
+});
+
+it("keeps newer CRM visibility from another tab on a partial save", async () => {
+	const writes = serveConfig({ initial: { ...config, webShowTracker: true, webShowUsers: true } });
+	await renderSettings();
+	await new ApiClient().updateConfig({ ...config, webShowTracker: false });
+	await act(async () => field("#webShowUsers").click());
+	jest.useFakeTimers();
+	await act(async () => button("Save").click());
+	expect(writes[1]).not.toHaveProperty("webShowTracker");
+	expect(writes[1]?.webShowUsers).toBe(false);
+	expect(field("#webShowTracker").checked).toBe(false);
+	await act(async () => jest.runAllTimers());
+});
+
+it("keeps CRM flags editable after refusal and cancels back to the snapshot", async () => {
+	serveConfig({ refuseSaves: true });
+	const page = await renderSettings();
+	await act(async () => field("#webShowStageDurations").click());
+	await act(async () => button("Save").click());
+	expect(page.textContent).toContain("Refused");
+	expect(button("Save").disabled).toBe(false);
+	await act(async () => button("Cancel").click());
+	expect(field("#webShowStageDurations").checked).toBe(true);
+});
+
 it("offers no editor command field and saves an empty checklist after its last item is removed", async () => {
 	const writes = serveConfig();
 	const container = await renderSettings();

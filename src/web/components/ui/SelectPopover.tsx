@@ -8,7 +8,9 @@ import {
 	useRef,
 	useState,
 } from "react";
-import { POPOVER_ITEM, POPOVER_MENU } from "./controls";
+import { POPOVER_ITEM, POPOVER_MENU, SELECT_TRIGGER } from "./controls";
+import { SpinnerIcon } from "./icons";
+import { usePresence } from "./motion";
 
 export interface SelectChoice {
 	value: string;
@@ -60,12 +62,29 @@ function assignRef<T>(ref: Ref<T> | undefined, value: T | null): void {
 	else (ref as { current: T | null }).current = value;
 }
 
-function computePopoverSide(side: "bottom" | "top" | "auto", button: HTMLButtonElement | null): "bottom" | "top" {
-	if (side !== "auto") return side;
-	if (!button || typeof window === "undefined") return "bottom";
+const POPOVER_ORIGIN: Record<"bottom" | "top", Record<"start" | "end", string>> = {
+	bottom: { start: "origin-top-left", end: "origin-top-right" },
+	top: { start: "origin-bottom-left", end: "origin-bottom-right" },
+};
+
+interface MenuPlacement {
+	side: "bottom" | "top";
+	maxHeight?: number;
+}
+
+function menuPlacement(side: "bottom" | "top" | "auto", button: HTMLButtonElement | null): MenuPlacement {
+	if (side !== "auto" || !button) return { side: side === "top" ? "top" : "bottom" };
 	const rect = button.getBoundingClientRect();
-	const spaceBelow = window.innerHeight - rect.bottom;
-	return spaceBelow < 220 && rect.top > spaceBelow ? "top" : "bottom";
+	const panel = button.closest("[data-panel-scroll-body]")?.getBoundingClientRect();
+	const below = (panel?.bottom ?? window.innerHeight) - rect.bottom;
+	const above = rect.top - (panel?.top ?? 0);
+	const openAbove = below < 220 && above > below;
+	const space = openAbove ? above : below;
+	return {
+		side: openAbove ? "top" : "bottom",
+		// In short panels keep the list scrollable inside the same area as its trigger.
+		maxHeight: panel && space < 256 ? Math.max(0, space - 4) : undefined,
+	};
 }
 
 export default function SelectPopover({
@@ -80,7 +99,7 @@ export default function SelectPopover({
 	describedBy,
 	invalid = false,
 	wrapperClassName = "relative inline-flex min-w-0",
-	triggerClassName = "inline-flex h-8 w-full min-w-0 items-center justify-between gap-2 rounded-control border border-line bg-surface px-2.5 text-[13px] text-ink transition-colors duration-200 hover:bg-hover focus-ring disabled:cursor-not-allowed disabled:opacity-60 aria-disabled:opacity-60",
+	triggerClassName = `${SELECT_TRIGGER} w-full justify-between`,
 	menuClassName = "min-w-44 max-w-72 max-h-64",
 	side = "auto",
 	align = "start",
@@ -89,7 +108,7 @@ export default function SelectPopover({
 	children,
 }: SelectPopoverProps) {
 	const [isOpen, setIsOpen] = useState(false);
-	const [resolvedSide, setResolvedSide] = useState<"bottom" | "top">(side === "top" ? "top" : "bottom");
+	const [placement, setPlacement] = useState<MenuPlacement>({ side: "bottom" });
 	const [activeIndex, setActiveIndex] = useState(0);
 	const wrapperRef = useRef<HTMLDivElement>(null);
 	const buttonRef = useRef<HTMLButtonElement | null>(null);
@@ -105,7 +124,9 @@ export default function SelectPopover({
 
 	const openMenu = (initialIndex = selectedIndex) => {
 		if (disabled || saving || visibleChoices.length === 0) return;
-		setResolvedSide(computePopoverSide(side, buttonRef.current));
+		// WebKit can leave focus on the task after a click. The open combobox must receive Escape and arrow keys.
+		buttonRef.current?.focus({ preventScroll: true });
+		setPlacement(menuPlacement(side, buttonRef.current));
 		setActiveIndex(Math.max(0, Math.min(initialIndex, visibleChoices.length - 1)));
 		setIsOpen(true);
 	};
@@ -213,9 +234,11 @@ export default function SelectPopover({
 		}
 	};
 
-	const placementClasses = `${resolvedSide === "top" ? "bottom-full mb-1" : "top-full mt-1"} ${
+	const placementClasses = `${placement.side === "top" ? "bottom-full mb-1" : "top-full mt-1"} ${
 		align === "end" ? "right-0" : "left-0"
 	}`;
+	const originClass = POPOVER_ORIGIN[placement.side][align];
+	const menuPresence = usePresence<HTMLDivElement>(isOpen, 150);
 	const activeChoice = isOpen ? visibleChoices[activeIndex] : undefined;
 
 	return (
@@ -236,6 +259,7 @@ export default function SelectPopover({
 				aria-controls={isOpen ? listboxId : undefined}
 				aria-activedescendant={activeChoice ? `${listboxId}-opt-${activeIndex}` : undefined}
 				aria-disabled={saving || undefined}
+				aria-busy={saving || undefined}
 				aria-describedby={describedBy}
 				aria-invalid={invalid || undefined}
 				disabled={disabled}
@@ -251,28 +275,35 @@ export default function SelectPopover({
 				) : (
 					<span className="min-w-0 truncate">{selectedChoice?.label ?? value}</span>
 				)}
-				{showCaret && (
-					<svg
-						viewBox="0 0 16 16"
-						className={`size-3.5 shrink-0 text-ink-3 transition-transform duration-150 ${isOpen ? "rotate-180" : ""}`}
-						fill="none"
-						stroke="currentColor"
-						strokeWidth="1.5"
-						strokeLinecap="round"
-						strokeLinejoin="round"
-						aria-hidden="true"
-					>
-						<path d="m4 6 4 4 4-4" />
-					</svg>
+				{saving ? (
+					<SpinnerIcon className="ml-auto size-3 shrink-0 text-ink-3" />
+				) : (
+					showCaret && (
+						<svg
+							viewBox="0 0 16 16"
+							className={`size-3.5 shrink-0 text-ink-3 transition-transform duration-150 ${isOpen ? "rotate-180" : ""}`}
+							fill="none"
+							stroke="currentColor"
+							strokeWidth="1.5"
+							strokeLinecap="round"
+							strokeLinejoin="round"
+							aria-hidden="true"
+						>
+							<path d="m4 6 4 4 4-4" />
+						</svg>
+					)
 				)}
 			</button>
 
-			{isOpen && (
+			{menuPresence.isPresent && (
 				<div
+					ref={menuPresence.ref}
+					data-state={menuPresence.state}
 					id={listboxId}
+					style={{ maxHeight: placement.maxHeight }}
 					role="listbox"
 					aria-label={label}
-					className={`absolute ${placementClasses} ${POPOVER_MENU} ${menuClassName}`}
+					className={`absolute ${placementClasses} ${originClass} ${POPOVER_MENU} ${menuClassName}`}
 				>
 					{visibleChoices.map((choice, index) => {
 						const isSelected = choice.value === value;

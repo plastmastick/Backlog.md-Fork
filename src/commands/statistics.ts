@@ -38,16 +38,15 @@ export async function runStatisticsCommand(options: RunStatisticsCommandOptions)
 
 	try {
 		const progressCallback = loadingScreen ? (msg: string) => loadingScreen.update(msg) : undefined;
-		const includeCrossBranch = options.outputMode === "interactive";
 		const snapshot =
 			options.kind === "workspace"
-				? await loadWorkspaceStatistics(options.root, {
+				? await loadWorkspaceStatistics(process.env.BACKLOG_SUPERPROJECT_ROOT ?? options.root, {
+						scopeSelector: process.env.BACKLOG_ACTIVE_SUBPROJECT,
 						windowDays: options.windowDays,
 						progressCallback,
 					})
 				: await loadSingleProjectStatistics(new Core(options.root), {
 						windowDays: options.windowDays,
-						includeCrossBranch,
 						progressCallback,
 					});
 

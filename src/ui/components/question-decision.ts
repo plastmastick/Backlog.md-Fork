@@ -24,7 +24,8 @@ async function readQuestionDecision(screen: ScreenInterface, decision: Decision,
 			height: "80%",
 			onDismiss: () => finish(),
 			onHelpClick: (relX) => {
-				if (relX <= 28) toggleView();
+				const toggleEnd = 1 + 7 + (atSource ? decision.id : source).length + 1;
+				if (relX <= toggleEnd) toggleView();
 				else finish();
 			},
 		});
@@ -52,7 +53,7 @@ async function readQuestionDecision(screen: ScreenInterface, decision: Decision,
 		const present = () => {
 			viewer.setContent(atSource ? questionText : decisionText);
 			viewer.setScrollPerc?.(0);
-			reflow("85%", "80%", ` [Enter] ${atSource ? decision.id : source} | [Esc] Back to task`);
+			reflow("85%", "80%", ` [Enter]${atSource ? decision.id : source} | [Esc]Back to task`);
 			screen.render();
 		};
 		toggleView = () => {
@@ -82,11 +83,11 @@ export async function openQuestionDecision(
 	const record = edits
 		? await core.promoteTaskAnswer(task.id, question.index, edits)
 		: question.decisionId
-			? await core.getDecision(question.decisionId)
+			? await core.getAnswerDecision(question.decisionId)
 			: null;
 	if (!record || !sameSourceQuestion(record.sourceQuestion, { taskId: task.id, index: question.index })) {
 		throw new Error("The project decision for this answer is no longer available.");
 	}
 	await readQuestionDecision(screen, record, task, question);
-	return edits ? core.getTask(task.id, { includeCrossBranch: false }) : null;
+	return edits ? core.getTask(task.id) : null;
 }

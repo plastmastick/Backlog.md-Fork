@@ -11,9 +11,9 @@ import {
 	type TaskRoles,
 	type TaskUpdateInput,
 } from "../types/index.ts";
-import { decisionIdsEqual } from "../utils/decision-id.ts";
 import { decisionMatchesAnswer } from "../utils/decision-source-question.ts";
 import { normalizeDueDate } from "../utils/due-date.ts";
+import { decisionReferenceKey } from "../utils/record-reference.ts";
 import { TASK_ROLE_FIELDS } from "../utils/task-roles.ts";
 
 export class TaskProjectError extends Error {}
@@ -144,9 +144,13 @@ function resolveSingleQuestion(
 		};
 	}
 
-	const decisionId = question.decisionId;
-	const activeMatches = activeDecisions.filter((decision) => decisionIdsEqual(decision.id, decisionId));
-	const archivedMatches = archivedDecisions.filter((decision) => decisionIdsEqual(decision.id, decisionId));
+	const decisionId = decisionReferenceKey(question.decisionId);
+	const activeMatches = activeDecisions.filter(
+		(decision) => decisionId && decisionReferenceKey(decision.id) === decisionId,
+	);
+	const archivedMatches = archivedDecisions.filter(
+		(decision) => decisionId && decisionReferenceKey(decision.id) === decisionId,
+	);
 	const allMatches = [...activeMatches, ...archivedMatches];
 	const matched = allMatches.length === 1 ? allMatches[0] : undefined;
 
@@ -219,9 +223,9 @@ function normalizeChecklistItems(raw: unknown): Array<{ text: string; checked: b
 		.filter((item) => item.text.length > 0);
 }
 
-function normalizeTrimmedStrings(raw: unknown): string[] {
+function definitionOfDoneStrings(raw: unknown): string[] {
 	if (!Array.isArray(raw)) return [];
-	return raw.map((item) => String(item ?? "").trim()).filter((item) => item.length > 0);
+	return raw.map((item) => String(item ?? ""));
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -271,6 +275,7 @@ export function normalizeTaskCreatePayload(
 			dueDate: dueDate.value ?? undefined,
 			description: readOptionalString(payload, "description"),
 			status: readOptionalString(payload, "status"),
+			force: payload.force === true,
 			priority: readOptionalString(payload, "priority"),
 			type: readOptionalString(payload, "type"),
 			milestone: readOptionalString(payload, "milestone"),
@@ -286,7 +291,7 @@ export function normalizeTaskCreatePayload(
 			implementationNotes: readOptionalString(payload, "implementationNotes"),
 			finalSummary: readOptionalString(payload, "finalSummary"),
 			acceptanceCriteria: normalizeChecklistItems(rawCriteria),
-			definitionOfDoneAdd: normalizeTrimmedStrings(payload.definitionOfDoneAdd),
+			definitionOfDoneAdd: definitionOfDoneStrings(payload.definitionOfDoneAdd),
 			disableDefinitionOfDoneDefaults: Boolean(payload.disableDefinitionOfDoneDefaults),
 		},
 	};
@@ -324,14 +329,12 @@ const ARRAY_UPDATE_FIELDS = [
 
 function normalizeCommentsPayload(updates: Record<string, unknown>): TaskCommentInput[] | undefined {
 	if ("appendComments" in updates && Array.isArray(updates.appendComments)) {
-		return updates.appendComments
-			.map((entry) => {
-				if (typeof entry === "string") return { body: entry.trim() };
-				const record = (entry ?? {}) as { body?: unknown; author?: unknown };
-				const author = typeof record.author === "string" && record.author.trim() ? record.author.trim() : undefined;
-				return { body: String(record.body ?? "").trim(), ...(author ? { author } : {}) };
-			})
-			.filter((comment) => comment.body.length > 0);
+		return updates.appendComments.map((entry) => {
+			if (typeof entry === "string") return { body: entry.trim() };
+			const record = (entry ?? {}) as { body?: unknown; author?: unknown };
+			const author = typeof record.author === "string" && record.author.trim() ? record.author.trim() : undefined;
+			return { body: String(record.body ?? "").trim(), ...(author ? { author } : {}) };
+		});
 	}
 
 	if (!("commentsAppend" in updates) || !Array.isArray(updates.commentsAppend)) {
@@ -342,12 +345,10 @@ function normalizeCommentsPayload(updates: Record<string, unknown>): TaskComment
 		typeof updates.commentAuthor === "string" && updates.commentAuthor.trim().length > 0
 			? updates.commentAuthor.trim()
 			: undefined;
-	return updates.commentsAppend
-		.map((body) => ({
-			body: String(body ?? "").trim(),
-			...(author ? { author } : {}),
-		}))
-		.filter((comment) => comment.body.length > 0);
+	return updates.commentsAppend.map((body) => ({
+		body: String(body ?? "").trim(),
+		...(author ? { author } : {}),
+	}));
 }
 
 function applyDodIndexFields(updates: Record<string, unknown>, updateInput: TaskUpdateInput): string | null {
@@ -373,6 +374,13 @@ export function normalizeTaskUpdatePayload(
 	if (!dueDate.ok) return dueDate;
 
 	const updateInput: TaskUpdateInput = {};
+	if (payload.force === true) updateInput.force = true;
+	if ("takeOver" in payload) {
+		if (typeof payload.takeOver !== "string" || !payload.takeOver || !Array.isArray(payload.assignee)) {
+			return { ok: false, error: "takeOver requires a revision and an assignee list." };
+		}
+		updateInput.takeOver = payload.takeOver;
+	}
 	if ("functionalSummary" in payload) {
 		if (typeof payload.functionalSummary !== "string")
 			return { ok: false, error: "functionalSummary must be a string." };
@@ -421,6 +429,9 @@ export function normalizeTaskUpdatePayload(
 	}
 
 	const appendComments = normalizeCommentsPayload(payload);
+	if (payload.commentAuthor !== undefined && !appendComments?.length) {
+		return { ok: false, error: "Comment text is required." };
+	}
 	if (appendComments !== undefined) {
 		updateInput.appendComments = appendComments;
 	}
@@ -432,12 +443,9 @@ export function normalizeTaskUpdatePayload(
 	}
 
 	if ("addDefinitionOfDone" in payload && Array.isArray(payload.addDefinitionOfDone)) {
-		updateInput.addDefinitionOfDone = normalizeChecklistItems(payload.addDefinitionOfDone).map((item) => ({
-			text: item.text.trim(),
-			checked: item.checked,
-		}));
+		updateInput.addDefinitionOfDone = normalizeChecklistItems(payload.addDefinitionOfDone);
 	} else if ("definitionOfDoneAdd" in payload && Array.isArray(payload.definitionOfDoneAdd)) {
-		updateInput.addDefinitionOfDone = normalizeTrimmedStrings(payload.definitionOfDoneAdd).map((text) => ({
+		updateInput.addDefinitionOfDone = definitionOfDoneStrings(payload.definitionOfDoneAdd).map((text) => ({
 			text,
 			checked: false,
 		}));

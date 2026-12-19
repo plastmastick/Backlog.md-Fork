@@ -1,9 +1,10 @@
 import { isDeepStrictEqual } from "node:util";
+import { storedHistory } from "../core/workflow-history.ts";
 import type { AcceptanceCriterion, Decision, Document, Task } from "../types/index.ts";
 import { normalizeAssignee } from "../utils/assignee.ts";
 import { formatSourceQuestion } from "../utils/decision-source-question.ts";
 import { TASK_ROLE_FIELDS } from "../utils/task-roles.ts";
-import { stringifyFrontmatter, updateDecisionFrontmatter } from "./frontmatter.ts";
+import { patchFrontmatter, stringifyFrontmatter } from "./frontmatter.ts";
 import { parseDecision } from "./parser.ts";
 import {
 	AcceptanceCriteriaManager,
@@ -66,9 +67,10 @@ export function serializeTask(
 	} = {},
 ): string {
 	normalizeAssignee(task);
-	const statusHistory = clearStatusHistory
-		? undefined
-		: task.statusHistory?.map(({ status, enteredAt, initial }) => ({ status, entered_at: enteredAt, initial }));
+	const { status_history: statusHistory, workflow_history } = storedHistory(
+		clearStatusHistory ? undefined : (task.statusHistory ?? previousTask?.statusHistory),
+		task.workflowHistory,
+	);
 	// Omitted optional fields are still owned: clearing one must not recover its original entry.
 	const frontmatter = {
 		id: task.id,
@@ -89,6 +91,7 @@ export function serializeTask(
 		reporter: task.reporter || undefined,
 		created_date: task.createdDate,
 		updated_date: task.updatedDate || undefined,
+		field_updated_at: task.fieldUpdatedAt,
 		due_date: task.dueDate || undefined,
 		labels: task.labels,
 		milestone: task.milestone || undefined,
@@ -103,6 +106,7 @@ export function serializeTask(
 		type: task.type || undefined,
 		ordinal: task.ordinal,
 		onStatusChange: task.onStatusChange || undefined,
+		workflow_history,
 	};
 
 	if (previousTask) {
@@ -216,7 +220,7 @@ export function serializeDecision(decision: Decision, originalContent = ""): str
 	for (const [key, field] of Object.entries(metadataFields)) {
 		if (decision[field] !== previous[field]) metadataUpdates[key] = decision[field];
 	}
-	const updatedHeader = updateDecisionFrontmatter(header, metadataUpdates);
+	const updatedHeader = patchFrontmatter(header, metadataUpdates);
 	return updatedHeader + body;
 }
 

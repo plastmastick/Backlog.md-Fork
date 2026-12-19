@@ -5,6 +5,7 @@ import { useI18n } from "../contexts/I18nContext";
 import { NO_MILESTONE, type TaskPageFilters, type TaskRoleFilterOptions, UNASSIGNED } from "../lib/task-filters.ts";
 import { getMilestoneLabel } from "../utils/milestones";
 import LabelFilterDropdown from "./LabelFilterDropdown";
+import { ReadyFilter } from "./TaskToolbar";
 import SelectPopover from "./ui/SelectPopover";
 
 export function projectOptions(projects: readonly BoardProject[]) {
@@ -13,6 +14,7 @@ export function projectOptions(projects: readonly BoardProject[]) {
 
 interface TaskFilterPanelProps {
 	id: string;
+	showReady: boolean;
 	filters: TaskPageFilters;
 	/** Receives only the filters a control changed. */
 	onChange: (changes: Partial<TaskPageFilters>) => void;
@@ -67,19 +69,37 @@ function FilterSelect({ name, label, value, options, onChange }: FilterSelectPro
 			value={value}
 			choices={choices}
 			onChange={onChange}
+			showCaret
 			wrapperClassName={`relative ${DROPDOWN_CLASS}`}
-			triggerClassName="flex h-8 w-full items-center justify-between gap-2 rounded-control border border-line bg-surface px-2.5 text-sm text-ink transition-colors duration-200 hover:bg-hover focus-ring"
 			menuClassName="min-w-full max-w-72 max-h-56"
 		>
 			<span>{name}</span>
-			<span className="truncate text-xs text-ink-3">{choice}</span>
+			<span className="ml-auto truncate text-ink-3">{choice}</span>
 		</SelectPopover>
 	);
 }
 
-/** The filters of the Tasks page. Every change goes to the URL through `onChange`, so both layouts follow it. */
+export function MilestoneFilter({ filters, milestones, milestoneEntities, onChange }:
+	Pick<TaskFilterPanelProps, "filters" | "milestones" | "milestoneEntities" | "onChange">) {
+	const { t } = useI18n();
+	return (
+		<FilterSelect
+			name={t("common.milestone")}
+			label={t("tasks.filterByMilestone")}
+			value={filters.milestone}
+			options={[
+				{ value: NO_MILESTONE, label: t("tasks.noMilestone") },
+				...milestones.map((milestone) => ({ value: milestone, label: getMilestoneLabel(milestone, milestoneEntities) })),
+			]}
+			onChange={(milestone) => onChange({ milestone })}
+		/>
+	);
+}
+
+/** The filters of the Tasks page. Every change goes to the URL through `onChange`, so every layout follows it. */
 export default function TaskFilterPanel({
 	id,
+	showReady,
 	filters,
 	onChange,
 	statuses,
@@ -100,6 +120,7 @@ export default function TaskFilterPanel({
 
 	return (
 		<div id={id} className="grid grid-cols-1 gap-2 pt-3 sm:grid-cols-2 md:flex md:flex-wrap md:items-center">
+			{showReady && <ReadyFilter ready={filters.ready} onToggle={() => onChange({ ready: !filters.ready })} />}
 			<LabelFilterDropdown
 				availableLabels={statuses}
 				selectedLabels={filters.statuses}

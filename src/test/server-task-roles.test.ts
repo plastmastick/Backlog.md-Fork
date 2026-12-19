@@ -79,6 +79,29 @@ describe("BacklogServer task roles", () => {
 		});
 	}
 
+	it("preflights the entire mixed completion batch before writing any file", async () => {
+		const ids: string[] = [];
+		for (const checked of [true, false]) {
+			const response = await request("/api/tasks", "POST", {
+				title: checked ? "Ready" : "Pending",
+				acceptanceCriteriaItems: [{ text: "Review", checked }],
+			});
+			expect(response.status).toBe(201);
+			ids.push((await response.json()).id);
+		}
+		const files = () => Promise.all(ids.map(savedMarkdown));
+		const before = await files();
+		const move = { taskIds: ids, targetStatus: "Done" };
+		const rejected = await request("/api/tasks/move", "POST", move);
+		expect(rejected.status).toBe(409);
+		expect(await rejected.json()).toMatchObject({ code: "UNCHECKED_CRITERIA" });
+		expect(await files()).toEqual(before);
+		const confirmed = await request("/api/tasks/move", "POST", { ...move, force: true });
+		expect(confirmed.status).toBe(200);
+		expect(await confirmed.json()).toMatchObject({ success: true, failures: [] });
+		for (const id of ids) expect((await filesystem.loadTask(id))?.status).toBe("Done");
+	});
+
 	async function savedMarkdown(id: string): Promise<string> {
 		const record = await filesystem.loadTask(id);
 		if (!record?.filePath) throw new Error(`Missing saved task ${id}`);
@@ -212,11 +235,16 @@ describe("BacklogServer task roles", () => {
 		try {
 			const workspaceFiles = new FileSystem(workspace);
 			await workspaceFiles.ensureBacklogStructure();
-			await Bun.write(workspaceFiles.configFilePath, previous);
+			const workspaceConfig = `${previous.trimEnd()}\nprojects: [sample]\n`;
+			await Bun.write(workspaceFiles.configFilePath, workspaceConfig);
+			const child = new FileSystem(join(workspace, "sample"));
+			await child.ensureBacklogStructure();
+			await Bun.write(child.configFilePath, previous);
+			const { readWorkspaceProjects } = await import("../file-system/workspace.ts");
 			server = new BacklogServer({
 				root: workspace,
 				file: join(workspace, "workspace.yml"),
-				projects: [{ id: "sample", path: root }],
+				projects: await readWorkspaceProjects(workspace),
 			});
 			await server.start(0, false);
 			for (const base of ["", "/projects/sample"]) {
@@ -228,7 +256,10 @@ describe("BacklogServer task roles", () => {
 				});
 				expect(rejected.status).toBe(missing);
 			}
-			for (const base of ["/workspace", "/projects/sample"]) {
+			for (const base of ["/projects/@root", "/projects/sample"]) {
+				const blocked = await request(`${base}/api/config`, "PUT", { webShowUsers: false });
+				expect(blocked.status).toBe(403);
+				expect(await blocked.json()).toHaveProperty("error");
 				const overview = await request(`${base}/api/overview?records=true`);
 				expect(overview.status).toBe(200);
 				const data = await overview.json();
@@ -237,7 +268,8 @@ describe("BacklogServer task roles", () => {
 			}
 			expect(await (await request("/projects/sample/api/config")).json()).not.toHaveProperty("participantRoles");
 			expect(await file.text()).toBe(previous);
-			expect(await Bun.file(workspaceFiles.configFilePath).text()).toBe(previous);
+			expect(await Bun.file(child.configFilePath).text()).toBe(previous);
+			expect(await Bun.file(workspaceFiles.configFilePath).text()).toBe(workspaceConfig);
 			const port = await request("/projects/sample/api/config", "PUT", { defaultPort: 7342 });
 			expect(port.status).toBe(200);
 			expect(await port.json()).not.toHaveProperty("participantRoles");
@@ -313,12 +345,23 @@ describe("BacklogServer task roles", () => {
 		}
 	});
 
+	async function confirmAssignment(path: string, input: { assignee: string[]; [key: string]: unknown }) {
+		const conflict = await request(path, "PUT", input);
+		expect(conflict.status).toBe(409);
+		const challenge = await conflict.json();
+		expect(challenge.code).toBe("TASK_ASSIGNED");
+		expect(typeof challenge.revision).toBe("string");
+		const response = await request(path, "PUT", { ...input, takeOver: challenge.revision });
+		expect(response.status, await response.clone().text()).toBe(200);
+		return response;
+	}
+
 	it("records normalized assignments, a status transition and explicit summaries through API and CLI", async () => {
 		const created = await request("/api/tasks", "POST", { title: "Sample history", assignee: ASSIGNEE, ...ROLES });
 		expect(created.status).toBe(201);
 		const { id } = (await created.json()) as Task;
 		const path = `/api/tasks/${id}`;
-		const response = await request(path, "PUT", {
+		const response = await confirmAssignment(path, {
 			status: "In Progress",
 			taskAuthor: " @sample-next ",
 			taskDeveloper: null,
@@ -339,11 +382,24 @@ describe("BacklogServer task roles", () => {
 			{ kind: "summary", at, text: "Reviewed the sample. Confirmed the behavior." },
 		]);
 		const source = await savedMarkdown(id);
-		expect(
-			(await request(path, "PUT", { taskAuthor: " @sample-next ", assignee: [" @sample-next "], taskDeveloper: null }))
-				.status,
-		).toBe(200);
+		expect((await request(path, "PUT", { taskAuthor: " @sample-next ", taskDeveloper: null })).status).toBe(200);
 		expect(await savedMarkdown(id)).toBe(source);
+		const repeated = await confirmAssignment(path, {
+			taskAuthor: " @sample-next ",
+			assignee: [" @sample-next "],
+			taskDeveloper: null,
+		});
+		const confirmedTask = (await repeated.json()) as Task;
+		const stamp = confirmedTask.fieldUpdatedAt?.assignee;
+		if (!stamp || !updated.fieldUpdatedAt?.assignee) throw new Error("Missing assignment confirmation timestamp");
+		expect(Date.parse(stamp)).toBeGreaterThan(Date.parse(updated.fieldUpdatedAt.assignee));
+		const confirmed = await savedMarkdown(id);
+		expect(confirmed).toBe(
+			source
+				.replace(`  assignee: '${updated.fieldUpdatedAt.assignee}'`, `  assignee: '${stamp}'`)
+				.replace(`updated_date: '${updated.updatedDate}'`, `updated_date: '${confirmedTask.updatedDate}'`),
+		);
+		expect((await filesystem.loadTask(id))?.activityHistory).toEqual(events);
 		expect(
 			(
 				await request(path, "PUT", {
@@ -352,7 +408,7 @@ describe("BacklogServer task roles", () => {
 			).status,
 		).toBe(400);
 		expect((await request(path, "PUT", { functionalSummary: false })).status).toBe(400);
-		expect(await savedMarkdown(id)).toBe(source);
+		expect(await savedMarkdown(id)).toBe(confirmed);
 		const edit =
 			await $`bun ${CLI_PATH} task edit ${id} --functional-summary ${"Recorded a separate result."} --notes ${"These notes are not activity."}`
 				.cwd(root)
@@ -413,7 +469,7 @@ describe("BacklogServer task roles", () => {
 			expect(bytes.subarray(delimiter + 4)).toEqual(original);
 		};
 		await checkBody();
-		const response = await request("/api/tasks/TASK-7", "PUT", { assignee: [" @sample-b ", "@sample-a"] });
+		const response = await confirmAssignment("/api/tasks/TASK-7", { assignee: [" @sample-b ", "@sample-a"] });
 		expect(response.status).toBe(200);
 		expect(((await response.json()) as Task).activityHistory).toEqual([
 			expect.objectContaining({ kind: "summary", text: "Recorded one result." }),
@@ -701,6 +757,62 @@ describe("BacklogServer task roles", () => {
 		});
 		expect(await readdir(draftsDir)).toEqual(draftsBefore);
 	});
+
+	it.each(["EROFS", "EIO"])("keeps CRM config unchanged when saving fails with %s", async (code) => {
+		const project = server.standaloneProject;
+		if (!project) throw new Error("Missing fixture board");
+		const file = Bun.file(filesystem.configFilePath);
+		const before = await file.text();
+		const save = spyOn(project.core.filesystem, "saveConfig").mockRejectedValueOnce(
+			Object.assign(new Error("Fixture failure"), { code }),
+		);
+		try {
+			const response = await request("/api/config", "PUT", { webShowTracker: false });
+			expect(response.status).toBe(code === "EROFS" ? 403 : 500);
+			expect(await response.json()).toHaveProperty("error");
+			expect(await file.text()).toBe(before);
+			expect(await (await request("/api/config")).json()).toMatchObject({ webShowTracker: true });
+		} finally {
+			save.mockRestore();
+		}
+	});
+
+	it("round trips CRM visibility through CLI, YAML and concurrent partial API updates", async () => {
+		const route = "/api/config";
+		const path = filesystem.configFilePath;
+		const keys = {
+			web_show_tracker: "webShowTracker",
+			web_show_users: "webShowUsers",
+			web_show_releases: "webShowReleases",
+			web_show_stage_durations: "webShowStageDurations",
+		};
+		await Bun.write(path, `${await Bun.file(path).text()}web_show_users: 'false'\ncustom_data: preserved\n`);
+		const defaults = Object.fromEntries(Object.values(keys).map((field) => [field, true]));
+		expect(await (await request(route)).json()).toMatchObject(defaults);
+		for (const [key, field] of Object.entries(keys)) {
+			const before = await Bun.file(path).text();
+			for (const value of [null, "false", 1, [], {}]) {
+				const invalid = await request(route, "PUT", { [field]: value, defaultPort: 7342 });
+				expect(invalid.status).toBe(400);
+				expect(await invalid.json()).toHaveProperty("error");
+			}
+			const bad = await $`bun ${CLI_PATH} config set ${key} invalid`.cwd(root).quiet().nothrow();
+			expect(bad.exitCode).not.toBe(0);
+			expect(await Bun.file(path).text()).toBe(before);
+			await $`bun ${CLI_PATH} config set ${field} false`.cwd(root).quiet();
+			expect((await $`bun ${CLI_PATH} config get ${key}`.cwd(root).quiet()).text().trim()).toBe("false");
+			expect(await (await request(route)).json()).toMatchObject({ [field]: false });
+		}
+		const responses = await Promise.all(Object.values(keys).map((field) => request(route, "PUT", { [field]: true })));
+		for (const response of responses) expect(response.status).toBe(200);
+		expect(await (await request(route)).json()).toMatchObject(defaults);
+		const last = await request(route, "PUT", { webShowTracker: false });
+		expect(await last.json()).toMatchObject({ ...defaults, webShowTracker: false });
+		expect(Bun.YAML.parse(await Bun.file(path).text())).toMatchObject({
+			custom_data: "preserved",
+			web_show_tracker: false,
+		});
+	}, 30000);
 
 	it.each([true, false])("reads YAML-only draft visibility %s after editor and port saves", async (hidden) => {
 		const route = "/api/config";

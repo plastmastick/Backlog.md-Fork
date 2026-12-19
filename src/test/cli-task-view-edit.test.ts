@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, setSystemTime } from "bun:test";
-import { mkdir } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { $ } from "bun";
 import { Core } from "../index.ts";
@@ -223,6 +223,54 @@ describe("CLI Integration", () => {
 			await initializeTestProject(core, "Edit Test Project", true);
 		});
 
+		it("refuses a first-line marker that would become active when saving the description", async () => {
+			const core = new Core(TEST_DIR);
+			const marker = "<!-- SECTION:DESCRIPTION:END -->";
+			const original = `Mention ${marker} inline.`;
+			const { task } = await core.createTaskFromInput({ title: "Markers", description: original });
+			const edit = { description: `\r\n  ${marker}\r\nImportant` };
+			await expect(core.updateTaskFromInput(task.id, edit, false)).rejects.toThrow(marker);
+			expect((await core.filesystem.loadTask(task.id))?.description).toBe(original);
+		});
+
+		it("keeps comments visible when the description quotes an unfinished Comments block", async () => {
+			const core = new Core(TEST_DIR);
+			const { task } = await core.createTaskFromInput({ title: "Example" });
+			const description = "## Comments\n<!-- COMMENTS:BEGIN -->\nExample";
+			await core.updateTaskFromInput(task.id, { appendComments: ["First"] }, false);
+			await core.updateTaskFromInput(task.id, { description }, false);
+			await core.updateTaskFromInput(task.id, { appendComments: ["Next"] }, false);
+			const saved = await core.filesystem.loadTask(task.id);
+			expect(saved?.description).toBe(description);
+			expect(saved?.comments?.map(({ body }) => body)).toEqual(["First", "Next"]);
+		});
+
+		it("rejects incomplete comments without partially updating the task", async () => {
+			const core = new Core(TEST_DIR);
+			const { task } = await core.createTaskFromInput({ title: "Comments" });
+			for (const flags of [
+				["--comment-author", "Alex"],
+				["--comment", "Valid", "--comment", " "],
+				["--comment", "First\n---\nSecond"],
+			]) {
+				const result = await $`bun ${CLI_PATH} task edit ${task.id} --title "Changed" ${flags}`
+					.cwd(TEST_DIR)
+					.quiet()
+					.nothrow();
+				expect(result.exitCode).not.toBe(0);
+				expect(result.stderr.toString()).toMatch(/comment/i);
+			}
+			await $`bun ${CLI_PATH} task edit ${task.id} --comment "One, two" --comment "Three" --comment-author Alex`
+				.cwd(TEST_DIR)
+				.quiet();
+			const saved = await core.filesystem.loadTask(task.id);
+			expect(saved?.title).toBe("Comments");
+			expect(saved?.comments?.map(({ body, author }) => [body, author])).toEqual([
+				["One, two", "Alex"],
+				["Three", "Alex"],
+			]);
+		});
+
 		it("should update task title, description, and status", async () => {
 			setSystemTime(new Date(EDIT_TIME));
 			const core = new Core(TEST_DIR);
@@ -400,6 +448,128 @@ describe("CLI Integration", () => {
 			expect(updatedTask?.labels).toEqual(["old"]);
 		});
 
+		it("adds and removes single dependencies and modified files, keeping the other entries", async () => {
+			const core = new Core(TEST_DIR);
+			const { task: first } = await core.createTaskFromInput({ title: "First" });
+			const { task: second } = await core.createTaskFromInput({ title: "Second" });
+			const { task } = await core.createTaskFromInput({
+				title: "List patches",
+				dependencies: [first.id],
+				modifiedFiles: ["a.ts", "b.ts"],
+			});
+			const edit = (flags: string[]) =>
+				$`bun ${CLI_PATH} task edit ${task.id} ${flags}`.cwd(TEST_DIR).quiet().nothrow();
+			const savedLists = async () => {
+				const saved = await core.filesystem.loadTask(task.id);
+				return { dependencies: saved?.dependencies, modifiedFiles: saved?.modifiedFiles };
+			};
+
+			const added = await edit(["--add-dep", second.id, "--add-modified-file", "c.ts,a.ts"]);
+			expect(added.exitCode).toBe(0);
+			expect(added.stdout.toString()).toContain(`Updated task ${task.id}`);
+			expect(await savedLists()).toEqual({
+				dependencies: [first.id, second.id],
+				modifiedFiles: ["a.ts", "b.ts", "c.ts"],
+			});
+
+			expect((await edit(["--remove-dep", first.id, "--remove-modified-file", "b.ts"])).exitCode).toBe(0);
+			expect(await savedLists()).toEqual({ dependencies: [second.id], modifiedFiles: ["a.ts", "c.ts"] });
+
+			const unknown = await edit(["--add-dep", "task-99", "--add-modified-file", "d.ts"]);
+			expect(unknown.exitCode).toBe(1);
+			expect(unknown.stderr.toString()).toContain("task-99");
+			expect(await savedLists()).toEqual({ dependencies: [second.id], modifiedFiles: ["a.ts", "c.ts"] });
+
+			expect((await edit(["--modified-file", "only.ts"])).exitCode).toBe(0);
+			expect((await savedLists()).modifiedFiles).toEqual(["only.ts"]);
+		});
+
+		it("clears modified files and labels with an empty value or the clear flag", async () => {
+			const core = new Core(TEST_DIR);
+			const { task } = await core.createTaskFromInput({
+				title: "Clear lists",
+				labels: ["ui"],
+				modifiedFiles: ["a.ts"],
+			});
+
+			await $`bun ${CLI_PATH} task edit ${task.id} --modified-file ${""} -l ${""}`.cwd(TEST_DIR).quiet();
+			const emptied = await core.filesystem.loadTask(task.id);
+			expect(emptied?.modifiedFiles).toEqual([]);
+			expect(emptied?.labels).toEqual([]);
+
+			await $`bun ${CLI_PATH} task edit ${task.id} --modified-file b.ts`.cwd(TEST_DIR).quiet();
+			await $`bun ${CLI_PATH} task edit ${task.id} --clear-modified-files`.cwd(TEST_DIR).quiet();
+			expect((await core.filesystem.loadTask(task.id))?.modifiedFiles).toEqual([]);
+
+			// The empty value is a second spelling of the clear flag, so the two may be combined.
+			await $`bun ${CLI_PATH} task edit ${task.id} --modified-file b.ts -l ui`.cwd(TEST_DIR).quiet();
+			await $`bun ${CLI_PATH} task edit ${task.id} --clear-modified-files --modified-file ${""} --clear-labels -l ${""}`
+				.cwd(TEST_DIR)
+				.quiet();
+			const cleared = await core.filesystem.loadTask(task.id);
+			expect(cleared?.modifiedFiles).toEqual([]);
+			expect(cleared?.labels).toEqual([]);
+		});
+
+		it("rejects a full-list or clear flag combined with an add or remove flag of the same list", async () => {
+			const core = new Core(TEST_DIR);
+			const { task: first } = await core.createTaskFromInput({ title: "First" });
+			const { task } = await core.createTaskFromInput({
+				title: "List conflicts",
+				dependencies: [first.id],
+				modifiedFiles: ["a.ts"],
+			});
+			if (!task.filePath) throw new Error("expected the created task file");
+			const before = await Bun.file(task.filePath).text();
+
+			const cases: Array<{ flags: string[]; message: string }> = [
+				{ flags: ["--dep", first.id, "--add-dep", first.id], message: "Cannot combine --dep with --add-dep" },
+				{ flags: ["--clear-deps", "--remove-dep", first.id], message: "Cannot combine --clear-deps with --remove-dep" },
+				{
+					flags: ["--modified-file", "b.ts", "--remove-modified-file", "a.ts"],
+					message: "Cannot combine --modified-file with --add-modified-file or --remove-modified-file",
+				},
+				{
+					flags: ["--clear-modified-files", "--add-modified-file", "b.ts"],
+					message: "Cannot combine --clear-modified-files with --add-modified-file",
+				},
+			];
+			for (const { flags, message } of cases) {
+				const result = await $`bun ${CLI_PATH} task edit ${task.id} ${flags}`.cwd(TEST_DIR).quiet().nothrow();
+				expect(result.exitCode).toBe(1);
+				expect(result.stderr.toString()).toContain(message);
+			}
+			expect(await Bun.file(task.filePath).text()).toBe(before);
+		});
+
+		it("names a linked worktree it cannot read and leaves the task unchanged", async () => {
+			const core = new Core(TEST_DIR);
+			const { task } = await core.createTaskFromInput({ title: "Unreadable worktree" });
+			if (!task.filePath) throw new Error("expected the created task file");
+			const before = await Bun.file(task.filePath).text();
+			const worktree = `${TEST_DIR}-linked`;
+			await $`git worktree add --detach ${worktree}`.cwd(TEST_DIR).quiet();
+			try {
+				// Stands in for a worktree that another Git command is adding or removing, or one that stays
+				// broken: Git cannot open a worktree whose .git file points at a missing directory.
+				await writeFile(join(worktree, ".git"), "gitdir: /nonexistent/gitdir\n");
+
+				const result = await $`bun ${CLI_PATH} task edit ${task.id} --add-modified-file src/a.ts`
+					.cwd(TEST_DIR)
+					.quiet()
+					.nothrow();
+				const stderr = result.stderr.toString();
+				expect(result.exitCode).toBe(1);
+				expect(stderr).toContain(`Cannot read the Git worktree at ${worktree}.`);
+				expect(stderr).toContain("Try again when that command has finished.");
+				expect(stderr).toContain("git worktree repair");
+				expect(stderr).not.toContain("usage:");
+				expect(await Bun.file(task.filePath).text()).toBe(before);
+			} finally {
+				await rm(worktree, { recursive: true, force: true });
+			}
+		});
+
 		it("should replace assignees from repeated CLI assignee flags", async () => {
 			const core = new Core(TEST_DIR);
 
@@ -417,7 +587,19 @@ describe("CLI Integration", () => {
 				false,
 			);
 
-			await $`bun ${CLI_PATH} task edit task-11 -a @alice -a @bob,@carol --plain`.cwd(TEST_DIR).quiet();
+			const attempt = await $`bun ${CLI_PATH} task edit task-11 -a @alice -a @bob,@carol -s Done --plain`
+				.cwd(TEST_DIR)
+				.quiet()
+				.nothrow();
+			expect(attempt.exitCode).not.toBe(0);
+			expect(attempt.stderr.toString()).toContain("@old");
+			expect((await core.filesystem.loadTask("task-11"))?.status).toBe("To Do");
+			const token = attempt.stderr.toString().match(/--take-over ([a-f0-9]+)/)?.[1];
+			expect(token).toBeDefined();
+			await $`bun ${CLI_PATH} task edit task-11 -a @alice -a @bob,@carol -s Done --take-over ${token} --plain`
+				.cwd(TEST_DIR)
+				.quiet();
+			expect((await core.filesystem.loadTask("task-11"))?.status).toBe("Done");
 
 			const updatedTask = await core.filesystem.loadTask("task-11");
 			expect(updatedTask?.assignee).toEqual(["@alice", "@bob", "@carol"]);
@@ -463,7 +645,11 @@ describe("CLI Integration", () => {
 				false,
 			);
 
-			await $`bun ${CLI_PATH} task edit task-13 -a ${""} --plain`.cwd(TEST_DIR).quiet();
+			const attempt = await $`bun ${CLI_PATH} task edit task-13 -a ${""} --plain`.cwd(TEST_DIR).quiet().nothrow();
+			expect(attempt.exitCode).not.toBe(0);
+			const token = attempt.stderr.toString().match(/--take-over ([a-f0-9]+)/)?.[1];
+			expect(token).toBeDefined();
+			await $`bun ${CLI_PATH} task edit task-13 -a ${""} --take-over ${token} --plain`.cwd(TEST_DIR).quiet();
 			expect((await core.filesystem.loadTask("task-13"))?.assignee).toEqual([]);
 		});
 

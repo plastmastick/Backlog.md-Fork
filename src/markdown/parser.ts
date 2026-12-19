@@ -1,12 +1,18 @@
-import type {
-	AcceptanceCriterion,
-	Decision,
-	Document,
-	Milestone,
-	ParsedMarkdown,
-	Task,
-	TaskRoles,
-	TaskStageEntry,
+import { projectHistory } from "../core/workflow-history.ts";
+import {
+	type AcceptanceCriterion,
+	type ChecklistItemNumbers,
+	type Decision,
+	type Document,
+	type Milestone,
+	type ParsedMarkdown,
+	type PendingPromotion,
+	TASK_FIELDS,
+	type Task,
+	type TaskFieldTimes,
+	type TaskRoles,
+	type TaskStageEntry,
+	type WorkflowHistoryEntry,
 } from "../types/index.ts";
 import { parseSourceQuestion } from "../utils/decision-source-question.ts";
 import { normalizeDueDate } from "../utils/due-date.ts";
@@ -16,7 +22,8 @@ import { parseTaskActivity } from "../utils/task-activity.ts";
 import { readTaskGeneration } from "../utils/task-generation.ts";
 import { getTaskRevision } from "../utils/task-revision.ts";
 import { TASK_ROLE_FIELDS } from "../utils/task-roles.ts";
-import { markdownHeader, readMarkdownFile } from "./document-file.ts";
+import { formatUtcTimestamp, parseStoredUtcDate } from "../utils/utc-timestamp.ts";
+import { DOCUMENT_EXCLUSION_FIELD, markdownHeader, readMarkdownFile } from "./document-file.ts";
 import { parseNormalizedFrontmatter } from "./frontmatter.ts";
 import {
 	AcceptanceCriteriaManager,
@@ -69,15 +76,62 @@ function isStructuredDependency(value: unknown): boolean {
 
 function parseStatusHistory(value: unknown, status: string): TaskStageEntry[] | undefined {
 	if (!Array.isArray(value)) return undefined;
-	const history = value.map((entry: unknown) => {
-		if (typeof entry !== "object" || !entry || !("status" in entry) || !("entered_at" in entry)) return undefined;
-		return {
-			status: entry.status,
-			enteredAt: entry.entered_at,
-			...("initial" in entry && { initial: entry.initial }),
-		};
-	});
-	return validateStageHistory(history, status);
+	return validateStageHistory(
+		value.map((entry: unknown) => {
+			if (!entry || typeof entry !== "object" || !("status" in entry) || !("entered_at" in entry)) return undefined;
+			return {
+				status: entry.status,
+				enteredAt: entry.entered_at,
+				...("initial" in entry && { initial: entry.initial }),
+			};
+		}),
+		status,
+	);
+}
+
+function readFieldTimes(value: unknown): TaskFieldTimes | undefined {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return;
+	const times: TaskFieldTimes = {};
+	for (const field of TASK_FIELDS) {
+		const time = normalizeDate((value as Record<string, unknown>)[field]);
+		if (time && Number.isFinite(Date.parse(time))) times[field] = new Date(time).toISOString();
+	}
+	return Object.keys(times).length ? times : undefined;
+}
+
+function readItemNumbers(value: unknown): ChecklistItemNumbers | undefined {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return;
+	const numbers: ChecklistItemNumbers = {};
+	for (const list of ["ac", "dod"] as const) {
+		const items = (value as Record<string, unknown>)[list];
+		const readable = Array.isArray(items)
+			? items.filter((item): item is number => typeof item === "number" && Number.isInteger(item) && item > 0)
+			: [];
+		if (readable.length) numbers[list] = readable;
+	}
+	return numbers.ac || numbers.dod ? numbers : undefined;
+}
+
+/** Keep each readable entry, as field_updated_at does. Entries are rebuilt in one key order. */
+function readWorkflowHistory(value: unknown): WorkflowHistoryEntry[] | undefined {
+	if (!Array.isArray(value)) return;
+	const entries: WorkflowHistoryEntry[] = [];
+	for (const item of value) {
+		if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+		const fields = item as Record<string, unknown>;
+		// YAML reads an unquoted timestamp as a Date.
+		const at = fields.at instanceof Date ? fields.at : parseStoredUtcDate(String(fields.at ?? ""));
+		if (!at || Number.isNaN(at.getTime())) continue;
+		const entry: WorkflowHistoryEntry = { at: formatUtcTimestamp(at) };
+		if (typeof fields.from === "string") entry.from = fields.from;
+		if (typeof fields.status === "string") entry.status = fields.status;
+		const checked = readItemNumbers(fields.checked);
+		if (checked) entry.checked = checked;
+		const unchecked = readItemNumbers(fields.unchecked);
+		if (unchecked) entry.unchecked = unchecked;
+		if (entry.status !== undefined || checked || unchecked) entries.push(entry);
+	}
+	return entries.length ? entries : undefined;
 }
 
 export function parseTask(content: string): Task {
@@ -112,6 +166,7 @@ export function parseTask(content: string): Task {
 
 	return {
 		revision: getTaskRevision(content),
+		fieldUpdatedAt: readFieldTimes(frontmatter.field_updated_at),
 		id,
 		...(taskGeneration && { taskGeneration }),
 		title: String(frontmatter.title || ""),
@@ -153,22 +208,31 @@ export function parseTask(content: string): Task {
 		type: frontmatter.type ? String(frontmatter.type) : undefined,
 		ordinal: frontmatter.ordinal !== undefined ? Number(frontmatter.ordinal) : undefined,
 		onStatusChange: frontmatter.onStatusChange ? String(frontmatter.onStatusChange) : undefined,
+		workflowHistory: projectHistory(
+			statusHistory,
+			frontmatter.status_history,
+			readWorkflowHistory(frontmatter.workflow_history),
+		),
 	};
+}
+
+function readPendingPromotion(receipt: unknown): PendingPromotion | undefined {
+	if (!receipt || typeof receipt !== "object") return;
+	if (!("sourceHash" in receipt) || typeof receipt.sourceHash !== "string") return;
+	if (!("sourceFile" in receipt) || typeof receipt.sourceFile !== "string") return;
+	const result: PendingPromotion = { sourceHash: receipt.sourceHash, sourceFile: receipt.sourceFile };
+	if ("linkHashes" in receipt && receipt.linkHashes && typeof receipt.linkHashes === "object") {
+		result.linkHashes = Object.fromEntries(
+			Object.entries(receipt.linkHashes).filter(([, hash]) => typeof hash === "string"),
+		);
+	}
+	return result;
 }
 
 export function parseDecision(content: string): Decision {
 	const { frontmatter, content: rawContent } = parseMarkdown(content, ["date", "updated_date"]);
 	const sections = getDecisionSections(rawContent);
-	const receipt = frontmatter.promotion_pending;
-	const pendingPromotion =
-		typeof receipt === "object" &&
-		receipt &&
-		"sourceHash" in receipt &&
-		typeof receipt.sourceHash === "string" &&
-		"sourceFile" in receipt &&
-		typeof receipt.sourceFile === "string"
-			? { sourceHash: receipt.sourceHash, sourceFile: receipt.sourceFile }
-			: undefined;
+	const pendingPromotion = readPendingPromotion(frontmatter.promotion_pending);
 
 	return {
 		id: String(frontmatter.id || ""),
@@ -196,23 +260,16 @@ export function parseDocument(content: string, path?: string): Document {
 		return readMarkdownFile(content.replace(/^\uFEFF/, ""), path, "");
 	}
 	const { frontmatter, content: rawContent } = parseMarkdown(content, ["created_date", "updated_date"]);
+	const exclusion = frontmatter[DOCUMENT_EXCLUSION_FIELD] === true ? { excludedFromBacklog: true } : {};
 	if (path !== undefined && !Object.hasOwn(frontmatter, "id")) {
-		return readMarkdownFile(content.slice(header.length), path, String(frontmatter.title || ""));
+		return { ...readMarkdownFile(content.slice(header.length), path, String(frontmatter.title || "")), ...exclusion };
 	}
-	const receipt = frontmatter.promotion_pending;
-	const pendingPromotion =
-		typeof receipt === "object" &&
-		receipt &&
-		"sourceHash" in receipt &&
-		typeof receipt.sourceHash === "string" &&
-		"sourceFile" in receipt &&
-		typeof receipt.sourceFile === "string"
-			? { sourceHash: receipt.sourceHash, sourceFile: receipt.sourceFile }
-			: undefined;
+	const pendingPromotion = readPendingPromotion(frontmatter.promotion_pending);
 	return {
+		...exclusion,
 		...(path !== undefined && { path }),
 		id: String(frontmatter.id || ""),
-		title: String(frontmatter.title || ""),
+		title: String(frontmatter.title || (path ? readMarkdownFile(rawContent, path, "").title : "")),
 		createdDate: normalizeDate(frontmatter.created_date),
 		updatedDate: frontmatter.updated_date ? normalizeDate(frontmatter.updated_date) : undefined,
 		...(typeof frontmatter.source_project === "string" && { sourceProject: frontmatter.source_project }),

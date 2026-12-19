@@ -16,10 +16,16 @@ import {
 	type StatisticsSnapshot,
 	type WorkspacePortfolioNode,
 } from "../core/statistics.ts";
+import {
+	filterAndSortPortfolioNodes,
+	type PortfolioFilterKey,
+	type PortfolioSortKey,
+	portfolioFilters,
+} from "../core/statistics-portfolio.ts";
 import { formatStatisticsPlainText } from "../formatters/statistics-plain-text.ts";
 import { isInitialStatus, isTerminalStatus } from "../utils/terminal-status.ts";
-import { bindClickableFooterBox, createInlineActionStrip, type InlineActionPill } from "./components/action-bar.ts";
-import { parseFooterHitZones } from "./footer-content.ts";
+import { ActionBar, createInlineActionStrip, type InlineActionPill } from "./components/action-bar.ts";
+import { formatShellKeyHints } from "./footer-content.ts";
 import {
 	type AgingChartMode,
 	type AttentionTuiRow,
@@ -33,7 +39,7 @@ import {
 	buildLiveNowActionCards,
 	createInMemoryTuiWindowLoader,
 	type DeliveryTuiRow,
-	filterAndSortPortfolioNodes,
+	fitUnblockerChartRows,
 	formatActivityCadenceTitle,
 	formatAgingHistogramTitle,
 	formatBlockerAndResponseSummary,
@@ -43,13 +49,10 @@ import {
 	formatRecordsSummaryLine,
 	formatWindowPillLabel,
 	getBottleneckSliceChoices,
-	getPortfolioFilterChoices,
 	getStatisticsSubTabs,
 	inspectStatisticsTaskInTui,
 	OPEN_SCOPE_PANEL_TITLE,
 	PORTFOLIO_SORT_CYCLE,
-	type PortfolioFilterKey,
-	type PortfolioSortKey,
 	resolveStatisticsTuiLayout,
 	STATISTICS_WINDOWS,
 	type StatisticsSubTabId,
@@ -156,6 +159,75 @@ function buildHeatmapMatrix(days: readonly DailyActivityPoint[]): {
 	return { matrix, rowLabels, columnLabels };
 }
 
+type ChartParent = NonNullable<Parameters<typeof linechart>[0]>["parent"];
+
+interface PanelPosition {
+	top: number | string;
+	left: number | string;
+	width: number | string;
+	height: number | string;
+}
+
+/**
+ * The Pulse tab's Throughput panel, in the wide and the compact layout: tasks created and completed per bucket,
+ * under a key with the selected period's totals and its label, the figures and order of the Flow line above it
+ * (+created / -completed). The chart's own legend stays off because it shows each line's newest bucket (this week,
+ * or today in a short period), which is often 0.
+ */
+function drawThroughputPanel(
+	parent: ChartParent,
+	position: PanelPosition,
+	trends: StatisticsSnapshot["trends"],
+	theme: BacklogTuiTheme,
+): void {
+	// Each entry feeds both its key swatch and its chart line, so the two always share a colour.
+	const chartLines = [
+		{
+			label: "Created",
+			color: theme.waiting,
+			periodTotal: trends.createdInWindow,
+			data: trends.weeklySeries.map((w) => w.created),
+		},
+		{
+			label: "Completed",
+			color: theme.success,
+			periodTotal: trends.completedInWindow,
+			data: trends.weeklySeries.map((w) => w.completed),
+		},
+	];
+	const panel = box({
+		parent,
+		...position,
+		border: ROUNDED_BORDER,
+		label: THROUGHPUT_PANEL_TITLE,
+		style: { bg: "default", border: { fg: theme.borderFocus } },
+	});
+	box({
+		parent: panel,
+		top: 0,
+		left: 0,
+		right: 0,
+		height: 1,
+		tags: true,
+		style: { bg: "default" },
+		content: [
+			...chartLines.map((line) => `${tuiFg("━", line.color)} ${line.label} ${line.periodTotal}`),
+			`(${formatWindowPillLabel(trends.windowDays)})`,
+		].join("   "),
+	});
+	linechart({
+		parent: panel as unknown as ChartParent,
+		top: 1,
+		left: 0,
+		right: 0,
+		bottom: 0,
+		style: { bg: "default" },
+		showLegend: false,
+		labels: trends.weeklySeries.map((w) => w.label),
+		series: chartLines.map(({ label, color, data }) => ({ label, color, data })),
+	});
+}
+
 interface InternalStatsMountOptions {
 	screen: ScreenInterface;
 	parent: ScreenInterface | BoxInterface;
@@ -174,7 +246,6 @@ function mountStatisticsController(opts: InternalStatsMountOptions): MountedTabC
 	let current = opts.initialSnapshot;
 	let loadingWindow = false;
 	let headerZones: HeaderHitZone[] = [];
-	let footerText = "";
 	let focusedWidget: { focus(): void } | null = null;
 
 	// Sub-tab interactive filter/sort state
@@ -204,21 +275,10 @@ function mountStatisticsController(opts: InternalStatsMountOptions): MountedTabC
 		top: 1,
 		left: 0,
 		width: "100%",
-		height: opts.embedded ? "100%-2" : "100%-3",
+		height: "100%-2",
 		style: { bg: "default" },
 	}) as BoxInterface;
-	const chartParent = bodyBox as unknown as NonNullable<Parameters<typeof barchart>[0]>["parent"];
-
-	const footerBox = box({
-		parent: opts.parent,
-		bottom: 0,
-		left: 0,
-		width: "100%",
-		height: opts.embedded ? 1 : 2,
-		tags: true,
-		mouse: true,
-		style: { bg: "default" },
-	}) as BoxInterface;
+	const chartParent = bodyBox as unknown as ChartParent;
 
 	const selectWindow = async (nextDays: number | null) => {
 		if (!opts.reloadSnapshot || loadingWindow) return;
@@ -300,24 +360,32 @@ function mountStatisticsController(opts: InternalStatsMountOptions): MountedTabC
 		const scopePart = opts.embedded ? " " : ` {bold}${scopeBadge}{/bold} `;
 		let col = visibleWidth(scopePart);
 
-		// Clickable window pills: [14d] [30d] [90d] [All] on wide screens, active [Win] pill on compact
+		// Clickable window pills: [W] 14d 30d 90d All on wide screens, [W]Win on compact
 		const windowSegments: string[] = [];
 		if (layout.compact) {
-			const winText = `[${formatWindowPillLabel(current.trends.windowDays)}]`;
-			const styled = tuiFg(winText, theme.waiting, { bold: true });
+			const winLabel = formatWindowPillLabel(current.trends.windowDays);
+			const winText = `[W]${winLabel}`;
+			const styled = `${tuiFg("[W]", theme.accentText, { bold: true })}${tuiFg(winLabel, theme.waiting, { bold: true })}`;
 			if (opts.reloadSnapshot) {
 				zones.push({ startCol: col, endCol: col + visibleWidth(winText), onPress: () => void cycleWindow() });
 			}
 			col += visibleWidth(winText);
 			windowSegments.push(styled);
 		} else {
+			if (opts.reloadSnapshot) {
+				const keyBadge = `${tuiFg("[W]", theme.accentText)} `;
+				const keyW = visibleWidth(keyBadge);
+				zones.push({ startCol: col, endCol: col + keyW, onPress: () => void cycleWindow() });
+				col += keyW;
+				windowSegments.push(keyBadge);
+			}
 			STATISTICS_WINDOWS.forEach((winDays, idx) => {
 				if (idx > 0) {
 					windowSegments.push(" ");
 					col += 1;
 				}
 				const isCurrent = current.trends.windowDays === winDays;
-				const raw = isCurrent ? ` ${formatWindowPillLabel(winDays)} ` : `[${formatWindowPillLabel(winDays)}]`;
+				const raw = ` ${formatWindowPillLabel(winDays)} `;
 				const styled = isCurrent ? tuiPill(raw, true, theme) : tuiFg(raw, theme.muted);
 				const w = visibleWidth(raw);
 				if (opts.reloadSnapshot) {
@@ -339,10 +407,19 @@ function mountStatisticsController(opts: InternalStatsMountOptions): MountedTabC
 				tabParts.push(sep);
 				col += sepWidth;
 			}
-			const prefix = opts.embedded ? "" : `${idx + 1}:`;
-			const rawLabel = t.id === activeTab ? `[${prefix}${t.label}]` : `${prefix}${t.label}`;
-			const styled =
-				t.id === activeTab ? tuiFg(rawLabel, theme.accentText, { bold: true }) : tuiFg(rawLabel, theme.muted);
+			const isActive = t.id === activeTab;
+			let rawLabel: string;
+			let styled: string;
+			if (opts.embedded) {
+				rawLabel = isActive ? ` ${t.label} ` : t.label;
+				styled = isActive ? tuiPill(rawLabel, true, theme) : tuiFg(rawLabel, theme.muted);
+			} else {
+				const keyTag = `[${idx + 1}]`;
+				rawLabel = isActive ? ` ${keyTag}${t.label} ` : `${keyTag}${t.label}`;
+				styled = isActive
+					? tuiPill(rawLabel, true, theme)
+					: `${tuiFg(keyTag, theme.accentText)}${tuiFg(t.label, theme.muted)}`;
+			}
 			const w = visibleWidth(rawLabel);
 			zones.push({
 				startCol: col,
@@ -366,24 +443,27 @@ function mountStatisticsController(opts: InternalStatsMountOptions): MountedTabC
 
 		const tabRange = `1-${tabs.length}`;
 		const switchHint = opts.embedded
-			? `${tuiFg("[←→]", theme.accentText)} Sub-Tab`
-			: `${tuiFg(`[${tabRange}/Tab/←→]`, theme.accentText)} Tab`;
+			? `${tuiFg("[←→]", theme.accentText)}Sub-Tab`
+			: `${tuiFg(`[${tabRange}/Tab/←→]`, theme.accentText)}Tab`;
 		const winHint = opts.reloadSnapshot
-			? ` | ${tuiFg("[W]", theme.accentText)} Window (${formatWindowPillLabel(current.trends.windowDays)})`
+			? ` | ${tuiFg("[W]", theme.accentText)}Window (${formatWindowPillLabel(current.trends.windowDays)})`
 			: "";
 		const contextHints: string[] = [];
 		if (activeTab === "portfolio") {
-			contextHints.push(`${tuiFg("[F]", theme.accentText)} Filter`, `${tuiFg("[O]", theme.accentText)} Sort`);
+			contextHints.push(`${tuiFg("[F]", theme.accentText)}Filter`, `${tuiFg("[O]", theme.accentText)}Sort`);
 		} else if (activeTab === "bottlenecks") {
-			contextHints.push(`${tuiFg("[F]", theme.accentText)} Slice`, `${tuiFg("[A]", theme.accentText)} Age Chart`);
+			contextHints.push(`${tuiFg("[F]", theme.accentText)}Slice`, `${tuiFg("[A]", theme.accentText)}Age Chart`);
 		}
 		if (opts.onSelectTask || opts.onNavigate) {
-			contextHints.push(`${tuiFg("[Enter]", theme.accentText)} Open`);
+			contextHints.push(`${tuiFg("[Enter]", theme.accentText)}Open`);
 		}
 		const ctxPart = contextHints.length > 0 ? ` | ${contextHints.join(" | ")}` : "";
-		const backHint = !opts.embedded && opts.canGoBack ? ` | ${tuiFg("[Bksp]", theme.accentText)} Back` : "";
-		footerText = ` ${switchHint}${winHint}${ctxPart} | ${tuiFg("[↑↓]", theme.accentText)} Scroll${backHint} | ${tuiFg("[q]", theme.accentText)} Quit`;
-		footerBox.setContent(footerText);
+		const backHint = !opts.embedded && opts.canGoBack ? ` | ${tuiFg("[Bksp]", theme.accentText)}Back` : "";
+		// Only the app shell opens help, so standalone statistics ends with quit alone.
+		const exitHints = opts.embedded ? formatShellKeyHints(theme) : `${tuiFg("[q]", theme.accentText)}Quit`;
+		actionBar.setContent(
+			` ${switchHint}${winHint}${ctxPart} | ${tuiFg("[↑↓]", theme.accentText)}Scroll${backHint} | ${exitHints}`,
+		);
 	};
 
 	headerBox.on("click", (mouse: MouseEventData) => {
@@ -396,11 +476,14 @@ function mountStatisticsController(opts: InternalStatsMountOptions): MountedTabC
 		}
 	});
 
-	bindClickableFooterBox(
-		footerBox,
-		opts.screen,
-		() => parseFooterHitZones(footerText),
-		(token) => {
+	const actionBar = new ActionBar({
+		parent: opts.parent,
+		screen: opts.screen,
+		// The body fills the rows between the header row and the footer, which wraps onto more rows when narrow.
+		onLayoutChange: (footerHeight) => {
+			bodyBox.height = `100%-${1 + footerHeight}`;
+		},
+		onTriggerToken: (token) => {
 			const lower = token.toLowerCase();
 			if (lower === "w") {
 				void cycleWindow();
@@ -424,7 +507,7 @@ function mountStatisticsController(opts: InternalStatsMountOptions): MountedTabC
 			}
 			return false;
 		},
-	);
+	});
 
 	const clearBody = () => {
 		focusedWidget = null;
@@ -440,6 +523,10 @@ function mountStatisticsController(opts: InternalStatsMountOptions): MountedTabC
 	) => {
 		let dispatchedThisTick = false;
 		grid.on("selectRow", (row: DataGridRow, index: number) => {
+			// blessed delivers one Enter as two key events, "enter" then "return". When "enter" closes a shell
+			// popup (such as Switch Project), focus is back on this grid before "return" arrives. Skip rows
+			// while an overlay is open, as createScopedKeyBinder does for the tab's other keys.
+			if (opts.isOverlayOpen?.()) return;
 			if (dispatchedThisTick) return;
 			dispatchedThisTick = true;
 			queueMicrotask(() => {
@@ -456,7 +543,7 @@ function mountStatisticsController(opts: InternalStatsMountOptions): MountedTabC
 		const compact = currentLayout().compact;
 
 		const visibleNodes = filterAndSortPortfolioNodes(current, portfolioFilter, portfolioSort);
-		const filterChoices = getPortfolioFilterChoices(current);
+		const filterChoices = portfolioFilters(current, portfolioFilter);
 
 		if (!compact) {
 			stackedbar({
@@ -500,9 +587,17 @@ function mountStatisticsController(opts: InternalStatsMountOptions): MountedTabC
 			left: 1,
 			right: 1,
 		});
+		const filterLabels: Record<PortfolioFilterKey, string> = {
+			all: "All",
+			healthy: "Healthy",
+			jammed: "Jammed",
+			starved: "Starved",
+			dormant: "Dormant",
+			complete: "Complete",
+		};
 		const filterPills: InlineActionPill[] = filterChoices.map((choice) => ({
 			id: `filter:${choice.key}`,
-			label: `${choice.label} ${choice.count}`,
+			label: `${filterLabels[choice.key]} ${choice.count}`,
 			active: portfolioFilter === choice.key,
 			onPress: () => {
 				portfolioFilter = choice.key;
@@ -669,22 +764,7 @@ function mountStatisticsController(opts: InternalStatsMountOptions): MountedTabC
 					` {bold}Window Pace:{/bold} ${trends.avgCompletedPerWeek}/wk · {bold}Lead Time:{/bold} ${leadMed} · {bold}Active Age:{/bold} ${wipMed}`,
 			});
 
-			linechart({
-				parent: chartParent,
-				top: 6,
-				left: 0,
-				width: "100%",
-				height: "100%-6",
-				border: ROUNDED_BORDER,
-				label: THROUGHPUT_PANEL_TITLE,
-				style: { bg: "default", border: { fg: theme.borderFocus } },
-				showLegend: true,
-				labels: trends.weeklySeries.map((w) => w.label),
-				series: [
-					{ label: "Completed", data: trends.weeklySeries.map((w) => w.completed), color: theme.success },
-					{ label: "Created", data: trends.weeklySeries.map((w) => w.created), color: theme.waiting },
-				],
-			});
+			drawThroughputPanel(chartParent, { top: 6, left: 0, width: "100%", height: "100%-6" }, trends, theme);
 			return;
 		}
 
@@ -715,22 +795,7 @@ function mountStatisticsController(opts: InternalStatsMountOptions): MountedTabC
 		});
 
 		// Panel 1 (single Y-axis): Discrete Created vs Completed throughput
-		linechart({
-			parent: chartParent,
-			top: 6,
-			left: 0,
-			width: "58%",
-			height: "34%-2",
-			border: ROUNDED_BORDER,
-			label: THROUGHPUT_PANEL_TITLE,
-			style: { bg: "default", border: { fg: theme.borderFocus } },
-			showLegend: true,
-			labels: trends.weeklySeries.map((w) => w.label),
-			series: [
-				{ label: "Completed", data: trends.weeklySeries.map((w) => w.completed), color: theme.success },
-				{ label: "Created", data: trends.weeklySeries.map((w) => w.created), color: theme.waiting },
-			],
-		});
+		drawThroughputPanel(chartParent, { top: 6, left: 0, width: "58%", height: "34%-2" }, trends, theme);
 
 		// Panel 2 (single Y-axis): Open Scope inventory area curve
 		linechart({
@@ -772,19 +837,8 @@ function mountStatisticsController(opts: InternalStatsMountOptions): MountedTabC
 			showLegend: true,
 		});
 
-		const statusRows: StackedBarRow[] = distributions.statusOrder.map((st, idx) => ({
-			label: st,
-			suffix: `${current.statusCounts[st] ?? 0}`,
-			segments: [
-				{
-					label: st,
-					value: current.statusCounts[st] ?? 0,
-					color: statusThemeColor(st, current.scope.statuses, idx, theme),
-				},
-			],
-		}));
-
-		stackedbar({
+		// One scale for every status: the largest count fills the track, so bar lengths compare across rows.
+		barchart({
 			parent: chartParent,
 			top: 6,
 			left: "58%",
@@ -793,8 +847,15 @@ function mountStatisticsController(opts: InternalStatsMountOptions): MountedTabC
 			border: ROUNDED_BORDER,
 			label: " Workflow Status Breakdown ",
 			style: { bg: "default", border: { fg: theme.borderMuted } },
-			showLegend: false,
-			rows: statusRows,
+			data: distributions.statusOrder.map((st, idx) => {
+				const count = current.statusCounts[st] ?? 0;
+				return {
+					label: st,
+					value: count,
+					suffix: `${count}`,
+					color: statusThemeColor(st, current.scope.statuses, idx, theme),
+				};
+			}),
 		});
 
 		const prioRows: StackedBarRow[] = distributions.statusByPriority.map((row) => ({
@@ -808,6 +869,7 @@ function mountStatisticsController(opts: InternalStatsMountOptions): MountedTabC
 			],
 		}));
 
+		// Unlike the status bars, each row fills the width on its own: neo-neo-bblessed's stackedbar has no shared scale.
 		stackedbar({
 			parent: chartParent,
 			top: "48%+3",
@@ -828,7 +890,7 @@ function mountStatisticsController(opts: InternalStatsMountOptions): MountedTabC
 		const compact = currentLayout().compact;
 
 		if (!compact) {
-			barchart({
+			const unblockerChart = barchart({
 				parent: chartParent,
 				top: 0,
 				left: 0,
@@ -838,18 +900,19 @@ function mountStatisticsController(opts: InternalStatsMountOptions): MountedTabC
 				label: ` Highest-Leverage Unblockers (${bottlenecks.unblockers.total}) `,
 				style: { bg: "default", border: { fg: theme.danger } },
 				emptyText: "No dependency blockers",
-				data: bottlenecks.unblockers.items.slice(0, 8).map((u) => {
-					const readyTag =
-						u.immediateReadyCount > 0 ? `+${u.immediateReadyCount} ready` : u.isReady ? "ready" : "blocked";
-					const gateTag = u.gatedMilestones.length > 0 ? ` · ${u.gatedMilestones.join(",")}` : "";
-					return {
-						label: `${u.id} ${u.title}`,
-						value: u.transitiveDependentsCount,
-						color: u.isReady ? theme.accent : theme.danger,
-						suffix: `${readyTag}${gateTag}`,
-					};
-				}),
 			});
+			const chartRows = fitUnblockerChartRows(
+				bottlenecks.unblockers.items.slice(0, 8),
+				unblockerChart.getPlotAreaSize().width,
+			);
+			unblockerChart.setData(
+				chartRows.map(({ unblocker, label, suffix }) => ({
+					label,
+					suffix,
+					value: unblocker.transitiveDependentsCount,
+					color: unblocker.state === "blocked" ? theme.danger : theme.accent,
+				})),
+			);
 
 			const dist = agingMode === "lead" ? timings.leadTime : timings.activeWipAge;
 			barchart({
@@ -889,7 +952,8 @@ function mountStatisticsController(opts: InternalStatsMountOptions): MountedTabC
 		if (!compact) {
 			slicePills.push({
 				id: "toggle-aging",
-				label: agingMode === "lead" ? "Chart: Lead Time [A]" : "Chart: Active Age [A]",
+				shortcut: "A",
+				label: agingMode === "lead" ? "Chart: Lead Time" : "Chart: Active Age",
 				tone: "muted",
 				onPress: () => toggleAgingChartMode(),
 			});
@@ -1251,7 +1315,8 @@ function mountStatisticsController(opts: InternalStatsMountOptions): MountedTabC
 			activeTasks: item.tasks,
 		}));
 
-		const totalRisks = rigor.collisionPairs.length + rigor.predictedCollisions.length;
+		const activePairs = rigor.collisionPairs.length;
+		const totalRisks = activePairs + rigor.predictedCollisions.length;
 		const grid = datagrid({
 			parent: chartParent,
 			top: "46%",
@@ -1259,7 +1324,7 @@ function mountStatisticsController(opts: InternalStatsMountOptions): MountedTabC
 			width: "100%",
 			height: "54%",
 			border: ROUNDED_BORDER,
-			label: ` Codebase Hotspots & File Collisions (${rigor.collisionPairs.length} active pairs · ${rigor.predictedCollisions.length} predicted) `,
+			label: ` Codebase Hotspots & File Collisions (${activePairs} active ${activePairs === 1 ? "pair" : "pairs"} · ${rigor.predictedCollisions.length} predicted) `,
 			style: { bg: "default", border: { fg: totalRisks > 0 ? theme.danger : theme.borderFocus } },
 			interactive: true,
 			keys: true,
@@ -1310,7 +1375,7 @@ function mountStatisticsController(opts: InternalStatsMountOptions): MountedTabC
 
 	const cycleActiveSubTabFilter = () => {
 		if (activeTab === "portfolio") {
-			const choices = getPortfolioFilterChoices(current);
+			const choices = portfolioFilters(current, portfolioFilter);
 			if (choices.length <= 1) return;
 			const idx = choices.findIndex((c) => c.key === portfolioFilter);
 			const next = choices[(idx + 1) % choices.length];
@@ -1400,7 +1465,7 @@ function mountStatisticsController(opts: InternalStatsMountOptions): MountedTabC
 			clearBody();
 			headerBox.destroy();
 			bodyBox.destroy();
-			footerBox.destroy();
+			actionBar.destroy();
 		},
 	};
 }

@@ -1,3 +1,4 @@
+import { taskRow } from "../server/task-rows.ts";
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { JSDOM } from "jsdom";
 import { act } from "react";
@@ -160,6 +161,7 @@ const renderTaskRoutes = (options: PageOptions) => {
 								<Routes location={options.background}>
 									<Route path="/tasks" element={page("list")} />
 									<Route path="/board" element={page("board")} />
+									<Route path="/flow" element={page("flow")} />
 									<Route
 										path="/milestones"
 										element={
@@ -228,7 +230,7 @@ const button = (container: HTMLElement, name: string): HTMLButtonElement => {
 	return match as HTMLButtonElement;
 };
 
-const layoutLink = (container: HTMLElement, name: "List" | "Board"): HTMLAnchorElement => {
+const layoutLink = (container: HTMLElement, name: "List" | "Board" | "Flow"): HTMLAnchorElement => {
 	const link = Array.from(container.querySelectorAll("nav[aria-label='Layout'] a")).find(
 		(element) => element.textContent?.trim() === name,
 	);
@@ -319,7 +321,7 @@ describe("Tasks page layouts", () => {
 		const updateTask = apiClient.updateTask;
 		apiClient.updateTask = async (id, patch) => {
 			updates.push([id, patch]);
-			return { ...unassigned, ...patch } as Task;
+			return { ...unassigned, ...patch } as Awaited<ReturnType<typeof updateTask>>;
 		};
 		try {
 			const container = renderPage("/milestones", { tasks: [assigned, unassigned], config });
@@ -359,6 +361,73 @@ describe("Tasks page layouts", () => {
 		await click(layoutLink(container, "List"));
 		expect(window.location.pathname).toBe("/tasks");
 		expect(window.location.search).toBe(query);
+	});
+
+	it("traces an outside blocker in milestone Flow and selects the newly ready task when the blocker finishes", async () => {
+		const start = createTask({ id: "task-1", title: "Prepare", milestone: "m-1", status: "In Progress" });
+		const finish = createTask({ id: "task-2", title: "Ship", milestone: "m-2", dependencies: [start.id] });
+		const data = (tasks: Task[]) => ({ tasks: withReadiness(tasks, { tasks, archivedTasks: [], statuses: STATUSES }) });
+		const container = renderPage("/tasks?milestone=m-2", data([start, finish]));
+		await click(layoutLink(container, "Flow"));
+		expect(window.location.search).toBe("?milestone=m-2");
+		expect(container.textContent).toContain("Outside filter");
+		const ship = () => Array.from(container.querySelectorAll("button")).find((item) => item.textContent?.includes("Ship"));
+		const target = ship();
+		if (!target) throw new Error("Missing dependent");
+		await click(target);
+		await click(button(container, "Show blocker"));
+		const selectedId = () => idOf(container.querySelector("a[aria-label^='Open ']")?.getAttribute("aria-label") ?? null);
+		expect(selectedId()).toBe(start.id);
+
+		renderTaskRoutes(data([{ ...start, status: "Done" }, finish]));
+		expect(container.textContent).not.toContain("Prepare");
+		expect(ship()?.getAttribute("aria-pressed")).toBe("true");
+		expect(selectedId()).toBe(finish.id);
+	});
+
+	it("keeps the Flow milestone picker available to recover from no matches without clearing other filters", async () => {
+		const page = renderPage("/flow?assignee=alice", {
+			tasks: withReadiness(TASKS, { tasks: TASKS, archivedTasks: [], statuses: STATUSES }),
+		});
+		const milestone = () => select(page, "Filter by milestone");
+		await setSelectValue(milestone(), "__none");
+
+		expect(milestone().closest("[hidden]")).toBeNull();
+		expect(comboboxValue(milestone())).toBe("__none");
+		expect(page.textContent).toContain("No tasks match these filters");
+		expect(page.textContent).not.toContain("No open tasks");
+
+		await setSelectValue(milestone(), "");
+		expect(search().has("milestone")).toBe(false);
+		expect(search().get("assignee")).toBe("alice");
+		expect(page.textContent).toContain("Fix login bug");
+		expect(page.textContent).not.toContain("Write docs");
+	});
+
+	it("keeps Ready in the Flow filter panel and carries it between layouts with the milestone", async () => {
+		const tasks = [
+			createTask({ title: "Build", milestone: "m-1" }),
+			createTask({ id: "task-2", title: "Ship", milestone: "m-1", dependencies: ["task-1"] }),
+		];
+		const page = renderPage("/tasks?milestone=m-1&ready=true", {
+			tasks: withReadiness(tasks, { tasks, archivedTasks: [], statuses: STATUSES }),
+		});
+		await click(layoutLink(page, "Flow"));
+		const filter = page.querySelector<HTMLButtonElement>("button[aria-controls='task-filters']")!;
+		expect(filter.textContent).toContain("2 active");
+		expect(page.textContent).not.toContain("Ship");
+		await click(filter);
+		const ready = button(page, "Ready");
+		expect(ready.closest("#task-filters")).toBeTruthy();
+		expect(ready.getAttribute("aria-pressed")).toBe("true");
+		await click(ready);
+		expect(page.textContent).toContain("Ship");
+		expect(search().has("ready")).toBe(false);
+		expect(search().get("milestone")).toBe("m-1");
+		await click(ready);
+		await click(layoutLink(page, "Board"));
+		expect(button(page, "Ready").getAttribute("aria-pressed")).toBe("true");
+		expect(boardTaskIds(page)).toEqual(["task-1"]);
 	});
 
 	it("filters both layouts by readiness and keeps the other filters when Ready is toggled", async () => {
@@ -452,11 +521,11 @@ describe("Tasks page layouts", () => {
 		createTask({ id: "task-204", title: "Labelled otherwise", status: "Done", labels: ["frontend"] }),
 	];
 
-	it("reads repeated label query parameters in both layouts", async () => {
+	it("requires every repeated label in both layouts", async () => {
 		await expectSameTasksInBothLayouts(
 			"label=bug&label=docs&label=support",
-			["task-201", "task-202", "task-203"],
-			MATCHING_TASKS,
+			["task-205"],
+			[...MATCHING_TASKS, createTask({ id: "task-205", title: "All labels", labels: ["docs", "support", "bug"] })],
 		);
 	});
 
@@ -527,8 +596,13 @@ describe("Tasks page layouts", () => {
 		expect(boardTaskIds(container).sort()).toEqual(["task-301", "task-302", "task-303", "task-304", "task-306", "task-307"]);
 	});
 
-	it("searches task descriptions through the shared task search in both layouts", async () => {
-		const container = renderPage("/tasks", { tasks: ORDER_FIXTURE_TASKS, priorities: ORDER_FIXTURE_PRIORITIES });
+	it.each(["published", "live"])("searches %s descriptions in both layouts", async (mode) => {
+		const fetchTasks = apiClient.fetchTasks;
+		const tasks = mode === "live" ? ORDER_FIXTURE_TASKS.map(taskRow) : ORDER_FIXTURE_TASKS;
+		apiClient.fetchTasks = async (options) =>
+			ORDER_FIXTURE_TASKS.filter(task => options?.search && task.description?.includes(options.search)).map(taskRow);
+		try {
+		const container = renderPage("/tasks", { tasks, priorities: ORDER_FIXTURE_PRIORITIES });
 		const field = container.querySelector("input[aria-label='Search tasks']") as HTMLInputElement;
 
 		// Only the descriptions of the To Do tasks say "orchard"; a search of titles alone would find nothing.
@@ -538,6 +612,9 @@ describe("Tasks page layouts", () => {
 
 		await click(layoutLink(container, "Board"));
 		expect(boardTaskIds(container).sort()).toEqual(["TASK-1", "TASK-3", "TASK-5", "TASK-6"]);
+		} finally {
+			apiClient.fetchTasks = fetchTasks;
+		}
 	});
 
 	it("writes the configured spelling of filter values once the configuration is known", async () => {
@@ -1355,6 +1432,28 @@ describe("List task links", () => {
 			expect(window.location.search).toBe("?state=archived");
 			expect(container.textContent).not.toContain("Shipped auth flow");
 			expect(requestedStates).toEqual(["completed", "archived"]);
+		} finally {
+			apiClient.fetchTasks = originalFetchTasks;
+		}
+	});
+
+	it("says what an empty Completed or Archived tab is missing instead of calling the project empty", async () => {
+		const originalFetchTasks = apiClient.fetchTasks;
+		apiClient.fetchTasks = (async () => []) as typeof apiClient.fetchTasks;
+
+		try {
+			const container = renderPage("/tasks", { tasks: [] });
+			expect(container.textContent).toContain("No tasks yet");
+
+			await click(button(container, "Completed"));
+			await waitFor(() => (container.textContent ?? "").includes("off the board"));
+			// The text names the cleanup by its button, the one that moves finished tasks to Completed.
+			expect(container.textContent).toContain("Clean up old tasks");
+			expect(container.textContent).not.toContain("No tasks yet");
+
+			await click(button(container, "Archived"));
+			await waitFor(() => (container.textContent ?? "").includes("No archived tasks"));
+			expect(container.textContent).not.toContain("No tasks yet");
 		} finally {
 			apiClient.fetchTasks = originalFetchTasks;
 		}

@@ -129,7 +129,7 @@ async function startLauncher(dir: string, args: string[]) {
 	};
 }
 
-async function startShutdownOwner() {
+async function startShutdownOwner(browserOpener: "finished" | "pending" = "finished") {
 	const dir = await createLauncherDir();
 	await createLauncherInstall(dir, (path) => copyFile(process.execPath, path));
 	const core = new Core(dir);
@@ -139,8 +139,8 @@ async function startShutdownOwner() {
 	const { server, port } = await listenOnEphemeralPort();
 	await closeServer(server);
 	const args = ["browser", "--no-open", "--port", String(port)];
-	// Load the real CLI and server class in the same process. Only stop duration is changed:
-	// the CLI still owns signal registration, its guard, exit status and actual resource cleanup.
+	// The real CLI owns signal registration, its guard, exit status and resource cleanup.
+	// A browser opener can keep start() pending even after the server is listening.
 	const module = join(import.meta.dir, "..", "server/index.ts");
 	const fixture = join(dir, "shutdown.ts");
 	await writeFile(
@@ -150,6 +150,7 @@ const start = Server.prototype.start;
 Server.prototype.start = async function (...args) {
 	await start.apply(this, args);
 	setImmediate(() => console.log("ready " + process.pid));
+	if (${browserOpener === "pending"}) await new Promise(() => {});
 };
 const stop = Server.prototype.stop;
 Server.prototype.stop = async function () {
@@ -219,7 +220,29 @@ describe.skipIf(isWindows)("launcher signal handling", () => {
 		expect(isRunning(fixture.binaryPid)).toBe(false);
 	});
 
-	for (const signal of ["SIGTERM", "SIGQUIT", "SIGINT"] as const) {
+	it.skipIf(process.platform !== "darwin")("skips browser startup if launchd already adopted the child", async () => {
+		const dir = await createLauncherDir();
+		await createLauncherInstall(dir, (path) => copyFile(process.execPath, path));
+		const preload = join(dir, "wait-for-launcher.ts");
+		await writeFile(preload, 'console.log("ready " + process.pid); while (process.ppid !== 1) await Bun.sleep(10);');
+		const cli = join(import.meta.dir, "..", "cli.ts");
+		const fixture = await startLauncher(dir, ["--preload", preload, cli, "browser", "--no-open", "--non-interactive"]);
+		fixture.launcher.kill("SIGKILL");
+		await fixture.closed();
+		expect(fixture.output()).toContain("Launcher exited");
+		expect(fixture.output()).not.toContain("browser interface running");
+	});
+
+	it("stops the browser if the launcher dies while the browser opener is still running", async () => {
+		const fixture = await startShutdownOwner("pending");
+		fixture.launcher.kill("SIGKILL");
+		await waitUntil(() => !isRunning(fixture.binaryPid), "browser to exit after launcher loss", 3000);
+		// The browser can exit before the last cleanup message reaches the reader.
+		await fixture.closed();
+		expect(fixture.output()).toContain("cleanup completed");
+	});
+
+	for (const signal of ["SIGTERM", "SIGQUIT", "SIGINT", "SIGHUP"] as const) {
 		it(`completes browser cleanup once after group ${signal}`, async () => {
 			const fixture = await startShutdownOwner();
 			process.kill(-(fixture.launcher.pid as number), signal as NodeJS.Signals);

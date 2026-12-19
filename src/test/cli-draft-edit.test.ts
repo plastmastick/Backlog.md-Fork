@@ -521,7 +521,7 @@ describe("atomic draft editing", () => {
 		const promotingCore = new Core(TEST_DIR);
 		try {
 			expect(await promotingCore.filesystem.loadDraft(draftId)).not.toBeNull();
-			expect(await promotingCore.promoteDraft(draftId, false)).toBe(true);
+			expect(await promotingCore.promoteDraft(draftId, false)).not.toBeNull();
 			expect(await promotingCore.filesystem.loadDraft(draftId)).toBeNull();
 		} finally {
 			promotingCore.disposeContentStore();
@@ -986,7 +986,12 @@ describe("draft identity edge cases", () => {
 			"--comment",
 			"--final-summary",
 			"--depends-on",
+			"--add-dep",
+			"--remove-dep",
 			"--clear-deps",
+			"--add-modified-file",
+			"--remove-modified-file",
+			"--clear-modified-files",
 			"--ref",
 			"--add-ref",
 			"--doc",

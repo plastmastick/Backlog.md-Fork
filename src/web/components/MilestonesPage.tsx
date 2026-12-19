@@ -1,7 +1,8 @@
 import { type DragEvent, type ReactNode, useEffect, useId, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import type { Milestone, MilestoneBucket, Task } from "../../types";
-import { createTaskSearchIndex } from "../../utils/task-search";
+import { useTaskTextSearch } from "../lib/use-task-text-search";
+import { formatVacatedIdCleanupMessage } from "../../utils/task-links";
 import { isTerminalStatus } from "../../utils/terminal-status.ts";
 import { useBrowserAccess } from "../contexts/BrowserAccessContext";
 import { useI18n } from "../contexts/I18nContext";
@@ -11,6 +12,7 @@ import {
 	buildMilestoneBuckets,
 	collectArchivedMilestoneKeys,
 	findMilestoneAliasConflict,
+	listsNoMilestoneBucket,
 	milestoneKey,
 	resolveMilestoneCapabilities,
 	summarizeMilestoneTasks,
@@ -25,9 +27,9 @@ import { RecordIndexHeader } from "./RecordPage";
 import StatusMark from "./StatusMark";
 import StoredDate from "./StoredDate";
 import { SuccessToast } from "./SuccessToast";
-import { DESTRUCTIVE_BUTTON, QUIET_CONTROL, SECONDARY_BUTTON } from "./TaskPageLayout";
+import { QUIET_CONTROL } from "./TaskPageLayout";
 import { TaskLayoutIcon } from "./TaskToolbar";
-import { CloseIcon, IconButton, SelectPopover } from "./ui";
+import { Button, CloseIcon, IconButton, SelectPopover } from "./ui";
 
 type RemoveTaskHandling = "clear" | "reassign";
 
@@ -35,6 +37,7 @@ type RemoveTaskHandling = "clear" | "reassign";
 type MilestoneDialogState = { mode: "new" } | { mode: "edit"; bucket: MilestoneBucket };
 
 interface MilestonesPageProps {
+	refreshVersion?: number;
 	tasks: Task[];
 	statuses: string[];
 	/** The configured priorities, highest first, for the priority bars of the rows. */
@@ -62,10 +65,11 @@ const NOTE_ACTION = "rounded-[4px] font-medium text-ink-2 transition-colors dura
 /**
  * The Milestones page: the tasks of each milestone, and the tasks without one, in groups that look like the status
  * groups of the Tasks list. A task moves to another milestone by dragging its row onto that milestone's group. Each
- * milestone links to its List and Board on the Tasks page; Edit, Archive and Remove are in its More actions menu.
+ * milestone links to its task layouts on the Tasks page; Edit, Archive and Remove are in its More actions menu.
  */
 export default function MilestonesPage({
 	tasks,
+	refreshVersion = 0,
 	statuses,
 	priorities,
 	milestoneEntities,
@@ -124,24 +128,18 @@ export default function MilestonesPage({
 	);
 	const searchQueryTrimmed = searchQuery.trim();
 	const isSearchActive = showTasks && searchQueryTrimmed.length > 0;
+	const search = useTaskTextSearch(tasks, isSearchActive ? searchQueryTrimmed : "", "active", refreshVersion);
 	const visibleBuckets = useMemo(() => {
 		if (!isSearchActive) {
 			return buckets;
 		}
 
-		// The shared task index, so a query means here what it means in the CLI, the TUI, and the
-		// rest of the web. The buckets are already loaded, so this filters them in place.
-		const matchedTaskIds = new Set(
-			createTaskSearchIndex(buckets.flatMap((bucket) => bucket.tasks))
-				.search({ query: searchQueryTrimmed })
-				.map((task) => task.id),
-		);
-
+		const matchedTaskIds = new Set(search.matches.map(task => task.id));
 		return buckets.map((bucket) => {
 			const filteredTasks = bucket.tasks.filter((task) => matchedTaskIds.has(task.id));
 			return { ...bucket, tasks: filteredTasks, ...summarizeMilestoneTasks(filteredTasks, statuses) };
 		});
-	}, [buckets, isSearchActive, searchQueryTrimmed, statuses]);
+	}, [buckets, isSearchActive, search.matches, statuses]);
 
 	// Separate buckets into categories and sort by ID ascending
 	const { noMilestoneBucket, activeMilestones, completedMilestones } = useMemo(() => {
@@ -205,7 +203,7 @@ export default function MilestonesPage({
 		(noMilestoneBucket?.tasks ?? []).filter((task) => !isTerminalStatus(task.status, statuses)),
 	);
 	// A search lists only the groups with matches.
-	const listsNoMilestoneGroup = isSearchActive ? tasksWithoutMilestone.length > 0 : (noMilestoneBucket?.total ?? 0) > 0;
+	const listsNoMilestoneGroup = isSearchActive ? tasksWithoutMilestone.length > 0 : listsNoMilestoneBucket(noMilestoneBucket);
 	const listedActiveMilestones = isSearchActive ? activeMilestones.filter((bucket) => bucket.total > 0) : activeMilestones;
 	const listedCompletedMilestones = isSearchActive
 		? completedMilestones.filter((bucket) => bucket.total > 0)
@@ -369,8 +367,11 @@ export default function MilestonesPage({
 		if (!window.confirm(t("recordArchive.confirmDelete", { title: milestone.title }))) return;
 		setArchivedBusyId(milestone.id);
 		try {
-			await apiClient.deleteMilestone(milestone.id);
-			showSuccess(t("milestones.deletedSuccess", { name: milestone.title }));
+			const report = await apiClient.deleteMilestone(milestone.id);
+			// The tasks and drafts that lost the milestone are named in the same words as the CLI uses.
+			const cleanup = formatVacatedIdCleanupMessage(milestone.id, report);
+			const deleted = t("milestones.deletedSuccess", { name: milestone.title });
+			showSuccess(cleanup ? `${deleted}\n${cleanup}` : deleted);
 			await onRefreshData?.();
 		} catch (err) {
 			setPageError(err instanceof Error ? err.message : "Failed to delete milestone.");
@@ -422,6 +423,10 @@ export default function MilestonesPage({
 						<Link to={`/board?lane=milestone&milestone=${encodeURIComponent(milestoneId)}`} className={QUIET_CONTROL}>
 							<TaskLayoutIcon layout="board" />
 							{t("tasks.board")}
+						</Link>
+						<Link to={`/flow?milestone=${encodeURIComponent(milestoneId)}`} className={QUIET_CONTROL}>
+							<TaskLayoutIcon layout="flow" />
+							{t("tasks.flow")}
 						</Link>
 						{(activeCapabilities.canEdit || activeCapabilities.canArchive || activeCapabilities.canRemove) && (
 							<div className="relative">
@@ -560,7 +565,9 @@ export default function MilestonesPage({
 							</li>
 						))}
 					</ul>
-				) : showsNoMatches ? (
+				) : search.error ? (
+					<p role="alert">{search.error.message}</p>
+				) : search.loading ? null : showsNoMatches ? (
 					<div className="panel-gutter py-10 text-center text-sm text-ink-2">
 						<p>{t("milestones.noTasksMatchSearch", { query: searchQueryTrimmed })}</p>
 						<button type="button" onClick={() => changeSearch("")} className={`${QUIET_CONTROL} mt-2`}>
@@ -681,17 +688,17 @@ export default function MilestonesPage({
 					</div>
 					{removeError && <p className="text-xs text-blocked">{removeError}</p>}
 					<div className="flex justify-end gap-2">
-						<button type="button" onClick={closeRemoveModal} className={SECONDARY_BUTTON}>
+						<Button variant="secondary" disabled={isRemoving} onClick={closeRemoveModal}>
 							{t("common.cancel")}
-						</button>
-						<button
-							type="button"
+						</Button>
+						<Button
+							variant="destructive"
+							loading={isRemoving}
+							disabled={removeTaskHandling === "reassign" && !removeReassignTo}
 							onClick={() => void handleRemoveMilestone()}
-							disabled={isRemoving || (removeTaskHandling === "reassign" && !removeReassignTo)}
-							className={DESTRUCTIVE_BUTTON}
 						>
 							{isRemoving ? t("milestones.removing") : t("milestones.removeMilestone")}
-						</button>
+						</Button>
 					</div>
 				</div>
 			</Modal>
@@ -711,7 +718,7 @@ interface GroupBarProps {
 	controls: string;
 	/** A milestone's progress, counts per status and due date. */
 	summary?: ReactNode;
-	/** A milestone's List and Board links and its More actions. */
+	/** A milestone's task layout links and its More actions. */
 	actions?: ReactNode;
 }
 

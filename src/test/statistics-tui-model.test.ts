@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { Core } from "../core/backlog.ts";
 import { computeProjectStatistics, computeWorkspaceStatistics } from "../core/statistics.ts";
 import * as statsLoader from "../core/statistics-loader.ts";
+import { filterAndSortPortfolioNodes } from "../core/statistics-portfolio.ts";
 import {
 	buildAssigneeGridRows,
 	buildBottleneckAttentionRows,
@@ -13,7 +14,6 @@ import {
 	buildHotspotAndCollisionRows,
 	buildLiveNowActionCards,
 	createInMemoryTuiWindowLoader,
-	filterAndSortPortfolioNodes,
 	formatActivityCadenceTitle,
 	formatAgingHistogramTitle,
 	formatBlockerAndResponseSummary,
@@ -123,6 +123,26 @@ describe("Statistics TUI 2.0 responsive layout, analytical builders, and in-memo
 		// 1. Live Now cards omit Drafts when 0 and include Drafts when > 0
 		const cardsNoDrafts = buildLiveNowActionCards(snap);
 		expect(cardsNoDrafts.map((c) => c.id)).toEqual(["waiting", "blocked", "risk", "ready"]);
+		// Each count agrees with its noun: one proposed decision, no questions, no collisions.
+		expect(cardsNoDrafts.find((c) => c.id === "waiting")?.detail).toBe("0 questions · 1 decision · 0 drafts");
+		expect(cardsNoDrafts.find((c) => c.id === "risk")?.detail).toBe("0 collisions · 0 stale · 0 overdue");
+		const oneCollision = computeProjectStatistics({
+			referenceDate: new Date("2026-12-08T12:00:00Z"),
+			tasks: ["C-1", "C-2"].map((id) => ({
+				id,
+				title: `Parser work ${id}`,
+				status: "In Progress",
+				assignee: [],
+				labels: [],
+				dependencies: [],
+				modifiedFiles: ["src/parser.ts"],
+				createdDate: "2026-12-07",
+				updatedDate: "2026-12-08",
+			})),
+		});
+		expect(buildLiveNowActionCards(oneCollision).find((c) => c.id === "risk")?.detail).toBe(
+			"1 collision · 0 stale · 0 overdue",
+		);
 		const snapWithDraft = computeProjectStatistics({
 			projectName: "Draft Suite",
 			referenceDate: new Date("2026-12-08T12:00:00Z"),

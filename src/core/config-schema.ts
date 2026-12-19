@@ -1,4 +1,4 @@
-import { DEFAULT_STATUSES } from "../constants/index.ts";
+import { DEFAULT_INIT_CONFIG, DEFAULT_STATUSES } from "../constants/index.ts";
 import type { BacklogConfig, BoardProject, BoardStatusGroup } from "../types/index.ts";
 import { readTaskTypeColors } from "../utils/board-metadata.ts";
 import { getDecisionStatusValues } from "../utils/decision-status.ts";
@@ -8,7 +8,24 @@ import { getTaskTypeValues } from "../utils/task-type-config.ts";
 
 export type ConfigMutabilityTier = "browser-safe" | "cli-only" | "init-only" | "managed";
 
+export const CRM_VISIBILITY = {
+	web_show_tracker: "webShowTracker",
+	web_show_users: "webShowUsers",
+	web_show_releases: "webShowReleases",
+	web_show_stage_durations: "webShowStageDurations",
+} as const;
+export const CRM_FIELDS = Object.values(CRM_VISIBILITY);
+const crmKeys = Object.keys(CRM_VISIBILITY) as (keyof typeof CRM_VISIBILITY)[];
+
+function crmField(key: string) {
+	return Object.hasOwn(CRM_VISIBILITY, key)
+		? CRM_VISIBILITY[key as keyof typeof CRM_VISIBILITY]
+		: CRM_FIELDS.find((field) => field === key);
+}
+
 export const CONFIG_GET_KEYS = [
+	...crmKeys,
+	...CRM_FIELDS,
 	"defaultEditor",
 	"projectName",
 	"defaultAssignee",
@@ -33,11 +50,14 @@ export const CONFIG_GET_KEYS = [
 	"filesystemOnly",
 	"bypassGitHooks",
 	"zeroPaddedIds",
+	"autoAssignDocumentIds",
 	"checkActiveBranches",
 	"activeBranchDays",
 ] as const;
 
 export const CONFIG_SET_KEYS = [
+	...crmKeys,
+	...CRM_FIELDS,
 	"defaultEditor",
 	"projectName",
 	"defaultAssignee",
@@ -55,11 +75,13 @@ export const CONFIG_SET_KEYS = [
 	"filesystemOnly",
 	"bypassGitHooks",
 	"zeroPaddedIds",
+	"autoAssignDocumentIds",
 	"checkActiveBranches",
 	"activeBranchDays",
 ] as const;
 
 export const BROWSER_MUTABLE_CONFIG_KEYS = [
+	...CRM_FIELDS,
 	"projectName",
 	"boardProjects",
 	"taskTypeColors",
@@ -89,6 +111,17 @@ export interface ConfigKeyDescriptor {
 }
 
 export const CONFIG_SCHEMA: Record<string, ConfigKeyDescriptor> = {
+	...Object.fromEntries(
+		[...crmKeys, ...CRM_FIELDS].map((key) => [
+			key,
+			{
+				tier: "browser-safe",
+				cliReadable: true,
+				cliMutable: true,
+				browserMutable: CRM_FIELDS.some((field) => field === key),
+			},
+		]),
+	),
 	projectName: { tier: "browser-safe", cliReadable: true, cliMutable: true, browserMutable: true },
 	defaultStatus: { tier: "browser-safe", cliReadable: true, cliMutable: true, browserMutable: true },
 	dateFormat: { tier: "browser-safe", cliReadable: true, cliMutable: true, browserMutable: true },
@@ -107,6 +140,7 @@ export const CONFIG_SCHEMA: Record<string, ConfigKeyDescriptor> = {
 	task_type_colors: { tier: "browser-safe", cliReadable: true, cliMutable: true, browserMutable: true },
 	filesystemOnly: { tier: "cli-only", cliReadable: true, cliMutable: true, browserMutable: false },
 	bypassGitHooks: { tier: "cli-only", cliReadable: true, cliMutable: true, browserMutable: false },
+	autoAssignDocumentIds: { tier: "cli-only", cliReadable: true, cliMutable: true, browserMutable: false },
 	checkActiveBranches: { tier: "cli-only", cliReadable: true, cliMutable: true, browserMutable: false },
 	activeBranchDays: { tier: "cli-only", cliReadable: true, cliMutable: true, browserMutable: false },
 	onStatusChange: { tier: "cli-only", cliReadable: false, cliMutable: false, browserMutable: false },
@@ -281,6 +315,8 @@ export function formatConfigGetValue(
 	key: string,
 	options: { milestoneIds?: string[] } = {},
 ): ConfigGetResult {
+	const field = crmField(key);
+	if (field) return { ok: true, output: String(config[field] !== false) };
 	switch (key) {
 		case "defaultEditor":
 			return config.defaultEditor
@@ -337,10 +373,12 @@ export function formatConfigGetValue(
 			return { ok: true, output: config.bypassGitHooks?.toString() || "" };
 		case "zeroPaddedIds":
 			return { ok: true, output: config.zeroPaddedIds?.toString() || "(disabled)" };
+		case "autoAssignDocumentIds":
+			return { ok: true, output: String(config.autoAssignDocumentIds ?? false) };
 		case "checkActiveBranches":
 			return { ok: true, output: config.checkActiveBranches?.toString() || "true" };
 		case "activeBranchDays":
-			return { ok: true, output: config.activeBranchDays?.toString() || "30" };
+			return { ok: true, output: String(config.activeBranchDays ?? DEFAULT_INIT_CONFIG.activeBranchDays) };
 		default:
 			return {
 				ok: false,
@@ -383,8 +421,9 @@ export function formatConfigListLines(config: BacklogConfig, options: { mileston
 		`  bypassGitHooks: ${config.bypassGitHooks ?? "(not set)"}`,
 		`  zeroPaddedIds: ${config.zeroPaddedIds ?? "(disabled)"}`,
 		`  taskPrefix: ${config.prefixes?.task || "task"} (read-only)`,
+		`  autoAssignDocumentIds: ${config.autoAssignDocumentIds ?? false}`,
 		`  checkActiveBranches: ${config.checkActiveBranches ?? "true"}`,
-		`  activeBranchDays: ${config.activeBranchDays ?? "30"}`,
+		`  activeBranchDays: ${config.activeBranchDays ?? DEFAULT_INIT_CONFIG.activeBranchDays}`,
 	];
 }
 
@@ -440,8 +479,7 @@ function managedOrInitRefusal(key: string): string[] | null {
 }
 
 export type CliConfigSetResult =
-	| { ok: true; next: BacklogConfig; requiresEditorValidation?: string }
-	| { ok: false; errorLines: string[] };
+	{ ok: true; next: BacklogConfig; requiresEditorValidation?: string } | { ok: false; errorLines: string[] };
 
 const CLI_BOOLEAN_FIELDS = [
 	"autoOpenBrowser",
@@ -449,10 +487,16 @@ const CLI_BOOLEAN_FIELDS = [
 	"remoteOperations",
 	"autoCommit",
 	"bypassGitHooks",
+	"autoAssignDocumentIds",
 	"checkActiveBranches",
 ] as const;
 
 export function applyCliConfigSet(current: BacklogConfig, key: string, value: string): CliConfigSetResult {
+	const field = crmField(key);
+	if (field) {
+		if (value !== "true" && value !== "false") return { ok: false, errorLines: [`${key} must be true or false`] };
+		return { ok: true, next: { ...current, [field]: value === "true" } };
+	}
 	const refusal = managedOrInitRefusal(key);
 	if (refusal) {
 		return { ok: false, errorLines: refusal };
@@ -574,6 +618,10 @@ function isValidBrowserConfigField(
 			return typeof value === "number" && Number.isInteger(value) && value > 0;
 		case "zeroPaddedIds":
 			return typeof value === "number" && Number.isInteger(value) && value >= 0;
+		case "webShowTracker":
+		case "webShowUsers":
+		case "webShowReleases":
+		case "webShowStageDurations":
 		case "autoCommit":
 		case "remoteOperations":
 		case "autoOpenBrowser":

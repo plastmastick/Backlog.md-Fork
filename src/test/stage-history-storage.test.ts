@@ -224,13 +224,17 @@ describe("persisted stage history", () => {
 		const original = (await core.createTaskFromInput({ title: "Card to demote", status: "In Progress" }, false)).task;
 		const newDraft = (await core.createTaskFromInput({ title: "New draft", status: "Draft" }, false)).task;
 		expect(newDraft.statusHistory).toBeUndefined();
-		expect((await core.demoteTask(original.id, false)).success).toBe(true);
+		const demotion = await core.demoteTask(original.id, false);
+		expect(demotion?.task.title).toBe(original.title);
+		expect(demotion?.newId).toBe(demotion?.task.id);
 		const demoted = (await core.filesystem.listDrafts()).find((draft) => draft.id !== newDraft.id);
 		if (!demoted?.filePath) throw new Error("Demoted draft was not saved");
 		expect(await Bun.file(demoted.filePath).text()).not.toContain("status_history:");
 
 		setSystemTime(new Date(ENTRY_TIME));
-		expect(await core.promoteDraft(demoted.id, false)).toBe(true);
+		const promotion = await core.promoteDraft(demoted.id, false);
+		expect(promotion?.task.title).toBe(original.title);
+		expect(promotion?.newId).toBe(promotion?.task.id);
 		const edited = await core.editTaskOrDraft(newDraft.id, { status: "In Progress" }, false);
 		const published = await core.filesystem.listTasks();
 		expect(published).toHaveLength(2);

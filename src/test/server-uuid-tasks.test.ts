@@ -4,6 +4,11 @@ import { join } from "node:path";
 import { ContentStore } from "../core/content-store.ts";
 import { UuidPublicationError, UuidTaskPublisher } from "../core/uuid-task-publication.ts";
 import { FileSystem } from "../file-system/operations.ts";
+import {
+	addConfiguredSubprojects,
+	readWorkspaceProjects,
+	removeConfiguredSubproject,
+} from "../file-system/workspace.ts";
 import { parseMarkdown } from "../markdown/parser.ts";
 import { BoardSyncWorker } from "../server/board-sync.ts";
 import { BacklogServer, resolveBrowserHost } from "../server/index.ts";
@@ -205,20 +210,25 @@ describe("UUID task routes", () => {
 		expect(await ordinary.json()).toMatchObject({ id: "TASK-1" });
 	});
 
-	it("routes workspace requests to the selected project's queue", async () => {
+	async function startWorkspace() {
 		await server.stop();
-		const projects = await Promise.all(
-			["app", "lib"].map(async (id) => {
+		const ids = ["app", "lib"];
+		await Promise.all(
+			ids.map(async (id) => {
 				const path = join(root, id);
 				await mkdir(path);
 				const fs = new FileSystem(path);
 				await fs.ensureBacklogStructure();
 				await fs.saveConfig({ ...config, projectName: id, uuidTaskPublication: id === "app" });
-				return { id, path };
 			}),
 		);
-		server = new BacklogServer({ root, file: join(root, "backlog.yml"), projects });
+		await addConfiguredSubprojects(root, ids);
+		server = new BacklogServer({ root, file: filesystem.configFilePath, projects: await readWorkspaceProjects(root) });
 		await start();
+	}
+
+	it("routes workspace requests to the selected project's queue", async () => {
+		await startWorkspace();
 		const queued = await fetch(`${origin}/projects/app/api/uuid-tasks`, postOptions({ title: "App task" }));
 		expect(queued.status).toBe(201);
 		const { path } = await queued.json();
@@ -231,6 +241,24 @@ describe("UUID task routes", () => {
 			pendingCount: 0,
 			publicationEnabled: false,
 		});
+	});
+
+	it("rejects a stale UUID write when another directory takes the same workspace project ID", async () => {
+		await startWorkspace();
+		const replacement = new FileSystem(join(root, "replacement", "app"));
+		await replacement.ensureBacklogStructure();
+		await replacement.saveConfig({ ...config, projectName: "Replacement", uuidTaskPublication: true });
+		await removeConfiguredSubproject(root, "app");
+		await addConfiguredSubprojects(root, ["replacement/app"]);
+		const app = (await readWorkspaceProjects(root)).find(({ id }) => id === "app");
+		expect(app?.path).toBe(replacement.rootDir);
+
+		const response = await fetch(`${origin}/projects/app/api/uuid-tasks`, postOptions({ title: "Stale request" }));
+		expect(response.status).toBe(409);
+		expect(await response.json()).toEqual({ error: "Workspace project changed. Reload the workspace." });
+		for (const path of [join(root, "app"), replacement.rootDir]) {
+			expect(await new UuidTaskPublisher(path).status()).toMatchObject({ pendingCount: 0 });
+		}
 	});
 
 	it("reports queue I/O failure instead of implying a successful create or an empty queue", async () => {

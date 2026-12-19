@@ -1,20 +1,29 @@
-import { type ReactNode, useMemo, useState } from "react";
+import { type ReactNode, useId, useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import {
 	formatDurationHoursOrDays,
 	type MilestoneStatisticsRow,
+	type PortfolioOwnOpenTasks,
 	type ProjectArchetype,
 	type StatisticsSnapshot,
 	type StatisticsTaskRef,
 	type UnblockerItem,
+	type UnblockerState,
 	type WorkspacePortfolioNode,
 } from "../../core/statistics";
+import {
+	filterAndSortPortfolioNodes,
+	type PortfolioFilterKey,
+	portfolioFilters,
+	portfolioOpenTaskTiles,
+	type PortfolioSortKey,
+} from "../../core/statistics-portfolio";
 import type { Task } from "../../types";
 import { formatPriorityLabel } from "../../utils/priority-config";
 import { useAddressBarLocation } from "../contexts/AddressBarLocationContext";
 import { useI18n } from "../contexts/I18nContext";
 import { taskLinkTarget } from "../lib/task-links";
-import { projectPageBase } from "../lib/workspace";
+import { projectPageBase, WORKSPACE_PAGE_ROUTERS, workspacePageAddress } from "../lib/workspace";
 import {
 	DonutChart,
 	type DonutSliceItem,
@@ -49,7 +58,7 @@ export function statisticsTasksHref(
 	params: Record<string, string | readonly string[] | undefined>,
 	scope?: StatisticsRouteScope,
 ): string {
-	const base = scope?.workspaceMode && scope.scopeId ? `${projectPageBase(scope.scopeId)}/tasks` : "/tasks";
+	const base = scope?.workspaceMode ? workspacePageAddress("/tasks", scope.scopeId) : "/tasks";
 	const search = new URLSearchParams();
 	for (const [key, raw] of Object.entries(params)) {
 		if (raw === undefined || raw === "") continue;
@@ -65,13 +74,31 @@ export function statisticsTasksHref(
 	return query ? `${base}?${query}` : base;
 }
 
-export function statisticsRecordHref(
-	recordPage: "/drafts" | "/decisions" | "/documentation" | "/milestones",
+/** Where a Statistics link leads, as the props of a router `Link`. */
+export interface StatisticsLinkTarget {
+	to: string;
+	/** The browser loads the page, because another router shows it. */
+	reloadDocument?: boolean;
+}
+
+/**
+ * A link to the drafts, documents or decisions of the project or workspace scope. In a workspace, Statistics is a page
+ * of the Overview router, and the records router shows documents and decisions (WORKSPACE_PAGE_ROUTERS). A workspace
+ * has no drafts page: its Overview lists the drafts waiting in each project.
+ */
+export function statisticsRecordLink(
+	recordPage: "/drafts" | "/decisions" | "/documentation",
 	scope?: StatisticsRouteScope,
-): string {
-	if (!scope?.workspaceMode) return recordPage;
-	const prefix = scope.scopeId ? projectPageBase(scope.scopeId) : "/workspace";
-	return `${prefix}${recordPage}`;
+): StatisticsLinkTarget {
+	if (!scope?.workspaceMode) return { to: recordPage };
+	const page = recordPage === "/drafts" ? "/" : recordPage;
+	return { to: workspacePageAddress(page, scope.scopeId), reloadDocument: WORKSPACE_PAGE_ROUTERS[page] !== "overview" };
+}
+
+/** A link to the decisions that wait for a review: the decision list filtered by status (`DecisionLog` reads it). */
+export function statisticsProposedDecisionsLink(scope?: StatisticsRouteScope): StatisticsLinkTarget {
+	const decisions = statisticsRecordLink("/decisions", scope);
+	return { ...decisions, to: `${decisions.to}?status=proposed` };
 }
 
 export function matchesStatisticsCrossFilter(
@@ -158,12 +185,15 @@ export function RefTaskList({
 	priorities,
 	workspaceMode,
 	rightLabel,
+	labelledBy,
 }: {
 	items: readonly StatisticsTaskRef[];
 	statuses: string[];
 	priorities?: string[];
 	workspaceMode?: boolean;
 	rightLabel?: (item: StatisticsTaskRef) => ReactNode;
+	/** Id of the visible caption that names the list for screen readers. */
+	labelledBy?: string;
 }) {
 	const navigate = useNavigate();
 	const { t } = useI18n();
@@ -216,7 +246,7 @@ export function RefTaskList({
 	};
 
 	return (
-		<ul role="list" className="divide-y divide-line-soft border-t border-line-soft">
+		<ul role="list" aria-labelledby={labelledBy} className="divide-y divide-line-soft border-t border-line-soft">
 			{items.map(renderRow)}
 		</ul>
 	);
@@ -225,76 +255,69 @@ export function RefTaskList({
 function archetypeMeta(
 	archetype: ProjectArchetype,
 	t: ReturnType<typeof useI18n>["t"],
-): { label: string; chipClass: string; tileFill: string; borderColor: string } {
+): { label: string; chipClass: string; tileColor: string } {
 	switch (archetype) {
 		case "jammed":
 			return {
 				label: t("stats.archetypeJammed"),
 				chipClass: "bg-blocked-bg text-blocked",
-				tileFill: "var(--color-blocked-bg)",
-				borderColor: "var(--color-blocked)",
+				tileColor: "var(--color-blocked)",
 			};
 		case "starved":
 			return {
 				label: t("stats.archetypeStarved"),
 				chipClass: "bg-you-bg text-you",
-				tileFill: "var(--color-you-bg)",
-				borderColor: "var(--color-you)",
+				tileColor: "var(--color-you)",
 			};
 		case "dormant":
 			return {
 				label: t("stats.archetypeDormant"),
 				chipClass: "bg-surface-2 text-ink-3",
-				tileFill: "var(--color-surface-2)",
-				borderColor: "var(--color-line)",
+				tileColor: "var(--color-ink-3)",
 			};
 		case "complete":
 			return {
 				label: t("stats.archetypeComplete"),
 				chipClass: "bg-surface-2 text-ink",
-				tileFill: "var(--color-surface)",
-				borderColor: "var(--color-ink-3)",
+				tileColor: "var(--color-ink-2)",
 			};
-		default:
+		case "empty":
+			return {
+				label: t("stats.noTasks"),
+				chipClass: "bg-surface-2 text-ink-3",
+				tileColor: "var(--color-ink-3)",
+			};
+		case "healthy":
 			return {
 				label: t("stats.archetypeHealthy"),
 				chipClass: "bg-surface-2 text-accent-text",
-				tileFill: "var(--color-surface)",
-				borderColor: "var(--color-accent-strong)",
+				tileColor: "var(--color-accent-text)",
 			};
 	}
 }
 
-type PortfolioSortKey = "tree" | "open" | "blocked" | "waiting" | "friction";
-
-function sortPortfolioNodes(
-	nodes: readonly WorkspacePortfolioNode[],
-	sortKey: PortfolioSortKey,
-): WorkspacePortfolioNode[] {
-	if (sortKey === "tree") return [...nodes];
-	return [...nodes].sort((a, b) => {
-		if (sortKey === "open") return b.openTasks - a.openTasks || a.name.localeCompare(b.name);
-		if (sortKey === "blocked") return b.stages.blocked - a.stages.blocked || b.openTasks - a.openTasks;
-		if (sortKey === "waiting") return b.waitingCount - a.waitingCount || b.openTasks - a.openTasks;
-		return b.frictionScore - a.frictionScore || b.openTasks - a.openTasks;
-	});
+// main.tsx mounts a router for one project at a time. Portfolio links use native anchors to switch projects.
+// The workspace root's own project (id ".") lives under /projects/@root, like every other project.
+function portfolioProjectHref(id: string, page: "statistics" | "tasks") {
+	return `${projectPageBase(id)}/${page}`;
 }
 
 function PortfolioRow({ node, sortKey }: { node: WorkspacePortfolioNode; sortKey: PortfolioSortKey }) {
-	const { t } = useI18n();
+	const { t, tPlural } = useI18n();
 	const meta = archetypeMeta(node.archetype, t);
 	const depth = sortKey === "tree" && node.treePath ? node.treePath.split("/").length - 1 : 0;
-	const statsHref = node.id === "." ? "/statistics" : `${projectPageBase(node.id)}/statistics`;
-	const tasksHref = node.id === "." ? "/tasks" : `${projectPageBase(node.id)}/tasks`;
+	const statsHref = portfolioProjectHref(node.id, "statistics");
+	const tasksHref = portfolioProjectHref(node.id, "tasks");
+	const openLabel = tPlural(node.openTasks, "stats.openOne", "stats.openOther");
 
 	return (
 		<li className="panel-gutter py-2.5 transition-colors hover:bg-hover">
 			<div className="grid grid-cols-1 items-center gap-3 @3xl:grid-cols-[minmax(190px,1.4fr)_auto_minmax(140px,1fr)_auto_auto]">
 				<div className="flex min-w-0 items-center gap-2" style={{ paddingLeft: depth * 14 }}>
 					{node.id !== "." && <ProjectMark id={node.id} />}
-					<Link to={statsHref} className="truncate text-[13.5px] font-semibold text-ink hover:underline focus-ring">
+					<a href={statsHref} className="truncate text-[13.5px] font-semibold text-ink hover:underline focus-ring">
 						{node.name}
-					</Link>
+					</a>
 					{node.isSuperproject && (
 						<span className="rounded-chip border border-line bg-surface px-1.5 py-0.5 font-mono text-[10.5px] text-ink-2">
 							{node.repoCount}
@@ -318,13 +341,13 @@ function PortfolioRow({ node, sortKey }: { node: WorkspacePortfolioNode; sortKey
 					)}
 				</div>
 
-				<Link
-					to={tasksHref}
+				<a
+					href={tasksHref}
 					className="flex items-center gap-1.5 rounded-control font-mono text-xs text-ink-2 hover:text-ink hover:underline focus-ring"
 				>
-					<span>{t("stats.openOfTotal", { open: node.openTasks, total: node.totalTasks })}</span>
-					<span className="text-ink-3">{`(${node.completionPercentage}%)`}</span>
-				</Link>
+					<span>{`${node.openTasks}/${node.totalTasks} ${openLabel}`}</span>
+					<span className="text-ink-3">· {t("stats.percentDone", { percent: node.completionPercentage })}</span>
+				</a>
 
 				<StackedBar
 					heightClass="h-2"
@@ -345,62 +368,70 @@ function PortfolioRow({ node, sortKey }: { node: WorkspacePortfolioNode; sortKey
 
 				<div className="flex items-center justify-end gap-2 font-mono text-xs text-ink-3">
 					{node.waitingCount > 0 && (
-						<Link
-							to={`${tasksHref}?needsFeedback=true`}
+						<a
+							href={`${tasksHref}?needsFeedback=true`}
+							title={t("stats.waitingOnYou")}
+							aria-label={`${t("stats.waitingOnYou")} ${node.waitingCount}`}
 							className="rounded-chip bg-you-bg px-1.5 py-0.5 font-medium text-you hover:underline focus-ring"
 						>
 							{`? ${node.waitingCount}`}
-						</Link>
+						</a>
 					)}
-					<span>{t("stats.daysShort", { days: node.medianLeadTimeDays })}</span>
+					<span title={t("stats.medianLeadTime")}>
+						<span className="sr-only">{`${t("stats.medianLeadTime")} `}</span>
+						{t("stats.daysShort", { days: node.medianLeadTimeDays })}
+					</span>
 				</div>
 			</div>
 		</li>
 	);
 }
 
-export function PortfolioTabView({ snapshot }: { snapshot: StatisticsSnapshot }) {
-	const { t } = useI18n();
-	const [archetypeFilter, setArchetypeFilter] = useState<ProjectArchetype | "all">("all");
-	const [sortKey, setSortKey] = useState<PortfolioSortKey>("tree");
-	const portfolio = snapshot.portfolio;
-	if (!portfolio || portfolio.nodes.length === 0) {
-		return <EmptyLine text={t("stats.noTasks")} />;
-	}
-
-	const leafNodes = portfolio.nodes.filter((n) => !n.isSuperproject && !n.error);
-	const openTreemapSource = (leafNodes.length > 0 ? leafNodes : portfolio.nodes).filter(
-		(n) => !n.error && n.openTasks > 0,
-	);
-	const treemapItems: TreemapTileItem[] = openTreemapSource.map((node) => {
-		const meta = archetypeMeta(node.archetype, t);
+function PortfolioTreemap({ tiles }: { tiles: readonly PortfolioOwnOpenTasks[] }) {
+	const { t, tPlural } = useI18n();
+	const label = t("stats.portfolioTreemap");
+	const items: TreemapTileItem[] = tiles.map((tile) => {
+		const meta = archetypeMeta(tile.archetype, t);
+		const openLabel = tPlural(tile.openTasks, "stats.openOne", "stats.openOther");
+		const ready = tPlural(tile.stages.ready, "stats.readyCountOne", "stats.readyCountOther");
+		const completed = t("common.percentCompleted", {
+			percent: tile.completionPercentage,
+			done: tile.completedTasks,
+			total: tile.totalTasks,
+		});
 		return {
-			id: node.id,
-			value: node.openTasks,
-			title: node.lineage,
-			subtitle: `${t("stats.openOfTotal", { open: node.openTasks, total: node.totalTasks })} (${node.completionPercentage}%)`,
-			badge: `${meta.label} · ${t("stats.readyCount", { count: node.stages.ready })}`,
-			fill: meta.tileFill,
-			borderColor: meta.borderColor,
-			href: node.id === "." ? "/statistics" : `${projectPageBase(node.id)}/statistics`,
+			id: tile.id,
+			value: tile.openTasks,
+			title: tile.name,
+			valueLabel: openLabel,
+			subtitle: ready,
+			status: meta.label,
+			color: meta.tileColor,
+			description: [tile.lineage, `${tile.openTasks} ${openLabel}`, ready, meta.label, completed].join(" · "),
+			href: portfolioProjectHref(tile.id, "statistics"),
 		};
 	});
 
-	const allFilterPills: Array<{ key: ProjectArchetype | "all"; label: string; count: number }> = [
-		{ key: "all", label: t("stats.windowAll"), count: portfolio.nodes.length },
-		{ key: "healthy", label: t("stats.archetypeHealthy"), count: portfolio.archetypeCounts.healthy },
-		{ key: "jammed", label: t("stats.archetypeJammed"), count: portfolio.archetypeCounts.jammed },
-		{ key: "starved", label: t("stats.archetypeStarved"), count: portfolio.archetypeCounts.starved },
-		{ key: "dormant", label: t("stats.archetypeDormant"), count: portfolio.archetypeCounts.dormant },
-		{ key: "complete", label: t("stats.archetypeComplete"), count: portfolio.archetypeCounts.complete },
-	];
-	const filterPills = allFilterPills.filter((item) => item.key === "all" || item.count > 0);
+	return (
+		<Section title={label}>
+			<div className="panel-gutter">
+				<TreemapChart items={items} label={label} emptyLabel={t("stats.noOpenTasks")} />
+			</div>
+		</Section>
+	);
+}
 
-	const visibleNodes = useMemo(() => {
-		const filtered = portfolio.nodes.filter((node) => archetypeFilter === "all" || node.archetype === archetypeFilter);
-		return sortPortfolioNodes(filtered, sortKey);
-	}, [portfolio.nodes, archetypeFilter, sortKey]);
+export function PortfolioTabView({ snapshot }: { snapshot: StatisticsSnapshot }) {
+	const { t } = useI18n();
+	const [archetypeFilter, setArchetypeFilter] = useState<PortfolioFilterKey>("all");
+	const [sortKey, setSortKey] = useState<PortfolioSortKey>("tree");
+	const visibleNodes = useMemo(
+		() => filterAndSortPortfolioNodes(snapshot, archetypeFilter, sortKey),
+		[snapshot, archetypeFilter, sortKey],
+	);
+	if (!snapshot.portfolio?.nodes.length) return <EmptyLine text={t("stats.noTasks")} />;
 
+	const filterPills = portfolioFilters(snapshot, archetypeFilter);
 	const sortOptions: Array<{ key: PortfolioSortKey; label: string }> = [
 		{ key: "tree", label: "Hierarchy" },
 		{ key: "open", label: "Open" },
@@ -420,6 +451,7 @@ export function PortfolioTabView({ snapshot }: { snapshot: StatisticsSnapshot })
 								<button
 									key={pill.key}
 									type="button"
+									aria-pressed={archetypeFilter === pill.key}
 									onClick={() => setArchetypeFilter(pill.key)}
 									className={`cursor-pointer rounded-chip px-2 py-0.5 font-mono text-[11px] transition-colors focus-ring ${
 										archetypeFilter === pill.key
@@ -427,15 +459,16 @@ export function PortfolioTabView({ snapshot }: { snapshot: StatisticsSnapshot })
 											: "bg-surface-2 text-ink-2 hover:bg-hover hover:text-ink"
 									}`}
 								>
-									{`${pill.label} ${pill.count}`}
+									{`${pill.key === "all" ? t("stats.windowAll") : archetypeMeta(pill.key, t).label} ${pill.count}`}
 								</button>
 							))}
 						</div>
-						<div className="flex items-center gap-1 border-l border-line-soft pl-2">
+						<div className="flex flex-wrap items-center gap-1 border-l border-line-soft pl-2">
 							{sortOptions.map((opt) => (
 								<button
 									key={opt.key}
 									type="button"
+									aria-pressed={sortKey === opt.key}
 									onClick={() => setSortKey(opt.key)}
 									className={`cursor-pointer rounded-chip px-1.5 py-0.5 font-mono text-[10.5px] transition-colors focus-ring ${
 										sortKey === opt.key ? "bg-surface text-ink ring-1 ring-inset ring-line" : "text-ink-3 hover:text-ink"
@@ -455,14 +488,7 @@ export function PortfolioTabView({ snapshot }: { snapshot: StatisticsSnapshot })
 				</ul>
 			</Section>
 
-			<Section
-				title={t("stats.portfolioTreemap")}
-				badge={<span className="font-mono text-xs text-ink-3">{t("stats.sizedByOpen")}</span>}
-			>
-				<div className="panel-gutter">
-					<TreemapChart items={treemapItems} emptyLabel={t("stats.emptyPortfolio")} />
-				</div>
-			</Section>
+			<PortfolioTreemap tiles={portfolioOpenTaskTiles(snapshot, archetypeFilter)} />
 		</div>
 	);
 }
@@ -480,7 +506,12 @@ function UnblockerRow({
 	const pct = Math.max(4, Math.round((item.transitiveDependentsCount / maxImpact) * 100));
 	const taskObj = refToMinimalTask(item);
 	const overviewProject = workspaceMode ? (item.projectId ?? ".") : undefined;
-	const stateText = item.needsFeedback ? t("stats.waitingOnYou") : item.isReady ? t("stats.readyNow") : item.status;
+	const stateLabels: Record<UnblockerState, string> = {
+		"waiting-on-answer": t("stats.waitingOnYou"),
+		"in-progress": item.status,
+		ready: t("stats.readyNow"),
+		blocked: t("stats.blocked"),
+	};
 	const milestoneSuffix = item.gatedMilestones.length > 0 ? ` · ${item.gatedMilestones.join(", ")}` : "";
 
 	return (
@@ -514,11 +545,11 @@ function UnblockerRow({
 						className="h-full rounded-[3px]"
 						style={{
 							width: `${pct}%`,
-							backgroundColor: item.isReady ? "var(--color-accent-strong)" : "var(--color-blocked)",
+							backgroundColor: item.state === "blocked" ? "var(--color-blocked)" : "var(--color-accent-strong)",
 						}}
 					/>
 				</div>
-				<span className="font-mono text-[11px] text-ink-3">{`${stateText}${milestoneSuffix}`}</span>
+				<span className="font-mono text-[11px] text-ink-3">{`${stateLabels[item.state]}${milestoneSuffix}`}</span>
 			</div>
 		</li>
 	);
@@ -613,7 +644,7 @@ export function BottlenecksTabView({
 								)}
 							</Link>
 							<Link
-								to={statisticsRecordHref("/decisions", routeScope)}
+								{...statisticsProposedDecisionsLink(routeScope)}
 								className="rounded-control border border-line bg-surface p-2.5 transition-colors hover:bg-hover focus-ring"
 							>
 								<p className="font-mono text-base font-semibold text-ink">{waiting.proposedDecisionsCount}</p>
@@ -828,6 +859,7 @@ export function DeliveryAndRigorTabView({
 }) {
 	const { t } = useI18n();
 	const navigate = useNavigate();
+	const unplannedCaptionId = useId();
 	const { delivery, distributions, rigor, records, summary } = snapshot;
 	const routeScope: StatisticsRouteScope = { workspaceMode, scopeId };
 
@@ -918,7 +950,11 @@ export function DeliveryAndRigorTabView({
 					</div>
 					{rigor.unplannedInProgressTasks.items.length > 0 && (
 						<div className="mt-4">
+							<p id={unplannedCaptionId} className="mb-2 panel-gutter text-xs font-medium text-ink-2">
+								{t("stats.unplannedWip")}
+							</p>
 							<RefTaskList
+								labelledBy={unplannedCaptionId}
 								items={rigor.unplannedInProgressTasks.items.slice(0, 6)}
 								statuses={statuses}
 								priorities={priorities}
@@ -933,7 +969,7 @@ export function DeliveryAndRigorTabView({
 						<div>
 							<div className="flex items-center justify-between text-xs">
 								<Link
-									to={statisticsRecordHref("/documentation", routeScope)}
+									{...statisticsRecordLink("/documentation", routeScope)}
 									className="font-medium text-ink hover:underline focus-ring"
 								>
 									{t("nav.docs")}
@@ -948,7 +984,7 @@ export function DeliveryAndRigorTabView({
 						<div>
 							<div className="flex items-center justify-between text-xs">
 								<Link
-									to={statisticsRecordHref("/decisions", routeScope)}
+									{...statisticsRecordLink("/decisions", routeScope)}
 									className="font-medium text-ink hover:underline focus-ring"
 								>
 									{t("nav.decisions")}
@@ -1014,7 +1050,7 @@ export function WorkloadAndHotspotsTabView({
 	workspaceMode?: boolean;
 	scopeId?: string;
 }) {
-	const { t } = useI18n();
+	const { t, tPlural } = useI18n();
 	const navigate = useNavigate();
 	const { distributions, rigor, summary } = snapshot;
 	const routeScope: StatisticsRouteScope = { workspaceMode, scopeId };
@@ -1056,7 +1092,7 @@ export function WorkloadAndHotspotsTabView({
 								to={statisticsTasksHref({ assignee: "__unassigned__", ready: "true" }, routeScope)}
 								className="rounded-chip bg-surface-2 px-2 py-0.5 font-mono text-[11px] text-ink-2 hover:text-ink hover:underline focus-ring"
 							>
-								{t("stats.unassignedCount", { count: summary.unassignedReadyCount })}
+								{tPlural(summary.unassignedReadyCount, "stats.unassignedCountOne", "stats.unassignedCountOther")}
 							</Link>
 						) : undefined
 					}
@@ -1091,10 +1127,27 @@ export function WorkloadAndHotspotsTabView({
 
 			{(rigor.collisionPairs.length > 0 || rigor.predictedCollisions.length > 0) && (
 				<Section
-					title={t("stats.activeCollisions")}
+					title={t("stats.fileCollisions")}
 					badge={
-						<span className="rounded-chip bg-blocked-bg px-2 py-0.5 font-mono text-xs text-blocked">
-							{rigor.collisionPairs.length + rigor.predictedCollisions.length}
+						<span className="flex items-center gap-1.5 font-mono text-xs">
+							<span
+								className={`rounded-chip px-2 py-0.5 ${rigor.collisionPairs.length > 0 ? "bg-blocked-bg text-blocked" : "bg-surface-2 text-ink-2"}`}
+							>
+								{tPlural(
+									rigor.collisionPairs.length,
+									"stats.activeCollisionCountOne",
+									"stats.activeCollisionCountOther",
+								)}
+							</span>
+							<span
+								className={`rounded-chip px-2 py-0.5 ${rigor.predictedCollisions.length > 0 ? "bg-you-bg text-you" : "bg-surface-2 text-ink-2"}`}
+							>
+								{tPlural(
+									rigor.predictedCollisions.length,
+									"stats.predictedOverlapCountOne",
+									"stats.predictedOverlapCountOther",
+								)}
+							</span>
 						</span>
 					}
 				>

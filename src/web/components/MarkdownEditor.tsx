@@ -31,7 +31,7 @@ import {
 import type { BlockStyleKey } from "./markdown-editor/commands";
 import EditorToolbar from "./markdown-editor/EditorToolbar";
 import { type EditorToolbarLabels, getEditorToolbarLabels } from "./markdown-editor/labels";
-import { CloseIcon, IconButton, SegmentedControl } from "./ui";
+import { ChevronDownIcon, CloseIcon, IconButton, SegmentedControl } from "./ui";
 
 export type MarkdownEditorViewMode = "write" | "split" | "preview";
 
@@ -68,6 +68,8 @@ interface MarkdownEditorProps {
 	/** Explicit dirty flag; defaults to comparing `value` against the initial value when mounted. */
 	dirty?: boolean;
 	defaultMode?: MarkdownEditorViewMode;
+	/** Put attachments and a formatting toggle beside the view switch in a short form. */
+	compact?: boolean;
 }
 
 const SUPPORTED_ASSET_EXTENSIONS = /\.(png|jpe?g|gif|webp|svg|avif|pdf)$/i;
@@ -107,7 +109,8 @@ function RecordHoverCard({
 	top: number;
 	left: number;
 	labels: EditorToolbarLabels;
-	onOpenPanel: () => void;
+	/** Absent where no side panel can show the record: the card then offers only the new tab. */
+	onOpenPanel?: () => void;
 	onMouseEnter: () => void;
 	onMouseLeave: () => void;
 }) {
@@ -130,13 +133,19 @@ function RecordHoverCard({
 			</div>
 			<div className="mb-2 line-clamp-2 font-medium text-ink">{record.title}</div>
 			<div className="flex items-center justify-between gap-2 border-t border-line-soft pt-1.5">
-				<button
-					type="button"
-					onClick={onOpenPanel}
-					className="font-medium text-accent-text hover:underline focus-ring"
-				>
-					{labels.openInPanel}
-				</button>
+				{onOpenPanel && (
+					<a
+						href={record.href}
+						onClick={(event) => {
+							if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+							event.preventDefault();
+							onOpenPanel();
+						}}
+						className="font-medium text-accent-text hover:underline focus-ring"
+					>
+						{labels.openInPanel}
+					</a>
+				)}
 				<a
 					href={record.href}
 					target="_blank"
@@ -165,6 +174,7 @@ export default function MarkdownEditor({
 	placeholder,
 	dirty,
 	defaultMode,
+	compact = false,
 }: MarkdownEditorProps) {
 	const { theme } = useTheme();
 	const { canWrite, apiClient, projectId, workspaceRecords } = useBrowserAccess();
@@ -180,6 +190,7 @@ export default function MarkdownEditor({
 	const [activeStyle, setActiveStyle] = useState<BlockStyleKey>("p");
 	const [cursorPos, setCursorPos] = useState({ line: 1, col: 1 });
 	const [linkMenuToken, setLinkMenuToken] = useState(0);
+	const [showFormatting, setShowFormatting] = useState(true);
 	const [isDraggingFiles, setIsDraggingFiles] = useState(false);
 	const [uploadingCount, setUploadingCount] = useState(0);
 	const [uploadError, setUploadError] = useState("");
@@ -217,7 +228,7 @@ export default function MarkdownEditor({
 
 	function selectMode(nextMode: MarkdownEditorViewMode) {
 		setMode(nextMode);
-		writePersistedEditorMode(nextMode);
+		if (!compact) writePersistedEditorMode(nextMode);
 	}
 
 	function applyNextValue(next: string) {
@@ -271,7 +282,10 @@ export default function MarkdownEditor({
 			setActiveStyle(style);
 			setCursorPos(pos);
 		},
-		onOpenLinkDialog: () => setLinkMenuToken((token) => token + 1),
+		onOpenLinkDialog: () => {
+			setShowFormatting(true);
+			setLinkMenuToken((token) => token + 1);
+		},
 		onPasteFiles: (data: DataTransfer | null) => {
 			if (!canWrite) return false;
 			const files = extractClipboardFiles(data);
@@ -406,6 +420,21 @@ export default function MarkdownEditor({
 	}
 
 	const resolvedHeight = cssHeight(height);
+	const attachButton = (
+		<button
+			type="button"
+			disabled={uploadingCount > 0}
+			onClick={() => fileInputRef.current?.click()}
+			title={t("editor.attachFile")}
+			aria-label={compact ? t("editor.attachFile") : undefined}
+			className={compact ? "jr-toolbar-btn focus-ring disabled:opacity-50" : "inline-flex items-center gap-1.5 text-left text-ink-2 hover:text-ink hover:underline focus-ring disabled:opacity-50"}
+		>
+			<svg className="size-3.5 shrink-0" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden="true">
+				<path d="M13.5 7.5 7.8 13.2a3.2 3.2 0 0 1-4.5-4.5l5.7-5.7a2.1 2.1 0 0 1 3 3L6.3 11.7a1 1 0 0 1-1.4-1.4L10 5.2" />
+			</svg>
+			{!compact && <span>{toolbarLabels.footerAttachHint}</span>}
+		</button>
+	);
 	const bodyGridClass =
 		mode === "split"
 			? "grid grid-cols-1 divide-y divide-line-soft md:grid-cols-2 md:divide-x md:divide-y-0"
@@ -434,6 +463,7 @@ export default function MarkdownEditor({
 				id={fileInputId}
 				type="file"
 				accept="image/*,application/pdf"
+				tabIndex={-1}
 				multiple
 				className="sr-only"
 				onChange={(event) => {
@@ -452,10 +482,28 @@ export default function MarkdownEditor({
 					value={mode}
 					onChange={selectMode}
 				/>
+				{compact && canWrite && showWritePane && (
+					<div className="flex items-center gap-1">
+						{!showFormatting && attachButton}
+						<button
+							type="button"
+							aria-label={`Aa · ${toolbarLabels.textStyle}`}
+							title={toolbarLabels.textStyle}
+							aria-expanded={showFormatting}
+							onClick={() => {
+								setLinkMenuToken(0);
+								setShowFormatting(!showFormatting);
+							}}
+							className="jr-toolbar-btn gap-1 px-2 focus-ring"
+						>
+							Aa <ChevronDownIcon className={`size-3 ${showFormatting ? "rotate-180" : ""}`} />
+						</button>
+					</div>
+				)}
 			</div>
 
 			{/* Jira-style Rich Formatting Toolbar */}
-			{canWrite && showWritePane && (
+			{canWrite && showWritePane && showFormatting && (
 				<EditorToolbar
 					viewRef={cmViewRef}
 					activeStyle={activeStyle}
@@ -485,18 +533,11 @@ export default function MarkdownEditor({
 			{/* Editor & Preview Panes */}
 			<div className={bodyGridClass}>
 				{showWritePane && (
-					<div className="min-w-0">
-						<div ref={cmHostRef} className="bl-cm-host" style={{ height: resolvedHeight }} />
-						<textarea
-							tabIndex={-1}
-							aria-label={label ?? "Markdown editor"}
-							placeholder={placeholder}
-							value={value}
-							readOnly={!canWrite}
-							onChange={(event) => applyNextValue(event.currentTarget.value)}
-							className="sr-only"
-						/>
-					</div>
+					<div
+						ref={cmHostRef}
+						className={compact ? "bl-cm-host min-w-0 overflow-hidden rounded-b-[9px]" : "bl-cm-host min-w-0"}
+						style={{ height: resolvedHeight }}
+					/>
 				)}
 				{mode !== "write" && (
 					<div
@@ -514,19 +555,9 @@ export default function MarkdownEditor({
 			</div>
 
 			{/* GitHub-style Footer Bar */}
-			{canWrite && showWritePane && (
+			{!compact && canWrite && showWritePane && (
 				<div className="flex flex-wrap items-center justify-between gap-2 rounded-b-[10px] border-t border-line-soft bg-surface-2 px-3 py-1.5 text-xs text-ink-3">
-					<button
-						type="button"
-						disabled={uploadingCount > 0}
-						onClick={() => fileInputRef.current?.click()}
-						className="inline-flex items-center gap-1.5 text-left text-ink-2 hover:text-ink hover:underline focus-ring disabled:opacity-50"
-					>
-						<svg className="size-3.5 shrink-0" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden="true">
-							<path d="M13.5 7.5 7.8 13.2a3.2 3.2 0 0 1-4.5-4.5l5.7-5.7a2.1 2.1 0 0 1 3 3L6.3 11.7a1 1 0 0 1-1.4-1.4L10 5.2" />
-						</svg>
-						<span>{toolbarLabels.footerAttachHint}</span>
-					</button>
+					{attachButton}
 					<span className="font-mono">
 						Ln {cursorPos.line}, Col {cursorPos.col}
 					</span>
@@ -547,11 +578,12 @@ export default function MarkdownEditor({
 						}
 					}}
 					onMouseLeave={() => setHoverCard(null)}
-					onOpenPanel={() => {
+					// The workspace's document and decision pages have no task panel.
+					onOpenPanel={hoverCard.record.kind === "task" && workspaceRecords ? undefined : () => {
 						const nav = buildOpenPanelNavigation(location, {
 							kind: hoverCard.record.kind,
 							id: hoverCard.record.id,
-						});
+						}, containerRef.current?.closest<HTMLElement>("[data-panel-scroll-body]")?.scrollTop);
 						setHoverCard(null);
 						navigate(nav.to, { state: nav.state, replace: nav.replace });
 					}}

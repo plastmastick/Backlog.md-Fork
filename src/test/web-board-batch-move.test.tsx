@@ -1230,7 +1230,10 @@ describe("Web board status groups", () => {
 			toggleStage(group, "First draft");
 			const card = getCard(container, source.id);
 			await dispatchDragStart(card);
-			await act(async () => { await Bun.sleep(0); });
+			// Queue behind Board's deferred drag reveal. Bun.sleep(0) can resume before that timer.
+			await act(async () => {
+				await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			});
 			expect(headings(getGroup(container, approval.title))).toEqual(["Approval"]);
 			expect(headings(group)).toEqual(["Drafting", "First draft"]);
 

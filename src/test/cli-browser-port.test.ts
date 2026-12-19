@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { Readable } from "node:stream";
 import { $ } from "bun";
 import { Core } from "../core/backlog.ts";
+import { CLI_AGENT_NUDGE_VERSION } from "../guidelines/index.ts";
 import { browserUrl } from "../utils/browser-host.ts";
 import {
 	closeServer,
@@ -20,23 +21,24 @@ type BrowserProcess = ChildProcessByStdio<null, Readable, Readable>;
 
 let TEST_DIR: string;
 
-async function waitForOutput(child: BrowserProcess, expected: string): Promise<string> {
+async function waitForBrowser(child: BrowserProcess, requestedPort: number) {
 	let output = "";
-	return new Promise((resolve, reject) => {
+	const port = await new Promise<number>((resolve, reject) => {
 		const timer = setTimeout(() => {
 			cleanup();
-			reject(new Error(`Timed out waiting for "${expected}". Output:\n${output}`));
+			reject(new Error(`Timed out waiting for the browser URL. Output:\n${output}`));
 		}, 10000);
 		const onData = (chunk: Buffer) => {
 			output += chunk.toString();
-			if (output.includes(expected)) {
+			const ready = output.match(/browser interface running at http:\/\/\S+:(\d+)\r?\n/);
+			if (ready) {
 				cleanup();
-				resolve(output);
+				resolve(Number(ready[1]));
 			}
 		};
 		const onExit = (code: number | null) => {
 			cleanup();
-			reject(new Error(`Process exited with code ${code} before "${expected}". Output:\n${output}`));
+			reject(new Error(`Process exited with code ${code} before printing the browser URL. Output:\n${output}`));
 		};
 		const cleanup = () => {
 			clearTimeout(timer);
@@ -49,6 +51,13 @@ async function waitForOutput(child: BrowserProcess, expected: string): Promise<s
 		child.stderr.on("data", onData);
 		child.once("exit", onExit);
 	});
+
+	// Another worker can claim the probe port before the CLI binds it.
+	if (port !== requestedPort) {
+		expect(port).toBeGreaterThan(requestedPort);
+		expect(output).toContain(`Port ${requestedPort} is already in use. Using port ${port} instead.`);
+	}
+	return { output, port };
 }
 
 async function stopChild(child: BrowserProcess): Promise<void> {
@@ -89,11 +98,12 @@ describe("browser command port selection", () => {
 		});
 
 		try {
-			const output = await waitForOutput(child, "browser interface running");
-			expect(output).toContain(`Port ${port} is already in use. Using port`);
+			const { output, port: selectedPort } = await waitForBrowser(child, port);
+			expect(selectedPort).toBeGreaterThan(port);
 			expect(output).not.toContain("Start on port");
 			expect(output).toContain("http://127.0.0.1:");
 			expect(output).not.toContain("Opening browser");
+			expect((await fetch(`http://127.0.0.1:${selectedPort}/api/tasks`)).status).toBe(200);
 		} finally {
 			await stopChild(child);
 			await closeServer(server);
@@ -136,9 +146,9 @@ describe("browser command port selection", () => {
 			stderr += chunk.toString();
 		});
 		try {
-			const output = await waitForOutput(child, "browser interface running");
+			const { output, port } = await waitForBrowser(child, probe.port);
 			expect(output).not.toContain("Opening browser");
-			const url = browserUrl(override ?? saved, probe.port);
+			const url = browserUrl(override ?? saved, port);
 			expect((await fetch(`${url}/api/tasks`)).status).toBe(200);
 			if (remote) {
 				expect(stderr).toContain("INSECURE REMOTE ACCESS");
@@ -152,6 +162,44 @@ describe("browser command port selection", () => {
 		} finally {
 			await stopChild(child);
 		}
+	});
+
+	it("refreshes older agent instructions before serving and reports each file in one line", async () => {
+		const agents = join(TEST_DIR, "AGENTS.md");
+		await writeFile(
+			agents,
+			"<!-- BACKLOG.MD GUIDELINES START -->\n<!-- backlog.md-instructions-version: 0.0.1 -->\nOld\n<!-- BACKLOG.MD GUIDELINES END -->\n",
+		);
+		// A folder named CLAUDE.md cannot be read as a file on any platform, so this file cannot be updated.
+		await mkdir(join(TEST_DIR, "CLAUDE.md"));
+		// Started in a subdirectory, the lines name the files by absolute path: `../AGENTS.md` is hard to place.
+		const nested = join(TEST_DIR, "src");
+		await mkdir(nested);
+		const probe = await listenOnEphemeralPort();
+		await closeServer(probe.server);
+		const child = spawn("bun", [CLI_PATH, "browser", "--port", String(probe.port), "--no-open"], {
+			cwd: nested,
+			env: { ...process.env, NO_COLOR: "1" },
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		let stderr = "";
+		child.stderr.on("data", (chunk) => {
+			stderr += chunk.toString();
+		});
+		const stderrClosed = new Promise((resolve) => child.stderr.once("close", resolve));
+
+		try {
+			const { output } = await waitForBrowser(child, probe.port);
+			expect(output).toContain(`Updated Backlog instructions: ${agents}\n`);
+			expect(await readFile(agents, "utf8")).toContain(`backlog.md-instructions-version: ${CLI_AGENT_NUDGE_VERSION}`);
+		} finally {
+			await stopChild(child);
+		}
+		await stderrClosed;
+		// One line with the file and the reason, and no stack trace.
+		const failureLines = stderr.trimEnd().split("\n");
+		expect(failureLines).toHaveLength(1);
+		expect(failureLines[0]).toStartWith(`Could not update Backlog instructions in ${join(TEST_DIR, "CLAUDE.md")}: `);
 	});
 
 	it("documents the safe default and the one-run hostname override", async () => {
@@ -187,8 +235,8 @@ describe("browser command port selection", () => {
 		});
 
 		try {
-			await waitForOutput(child, "browser interface running");
-			const result = await fetch(`http://127.0.0.1:${probe.port}/api/workspace`);
+			const { port } = await waitForBrowser(child, probe.port);
+			const result = await fetch(`http://127.0.0.1:${port}/api/workspace`);
 			expect(await result.json()).toMatchObject({
 				mode: "workspace",
 				projects: [{ id: "product", projectName: "Product" }],
@@ -223,8 +271,8 @@ describe("browser command port selection", () => {
 		});
 
 		try {
-			await waitForOutput(child, "browser interface running");
-			const response = await fetch(`http://127.0.0.1:${probe.port}/api/status`);
+			const { port } = await waitForBrowser(child, probe.port);
+			const response = await fetch(`http://127.0.0.1:${port}/api/status`);
 			expect(response.status).toBe(200);
 			const status = (await response.json()) as { initialized: boolean; projectPath: string };
 			expect(status.initialized).toBe(false);

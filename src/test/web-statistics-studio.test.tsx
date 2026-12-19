@@ -6,6 +6,11 @@ import { MemoryRouter, useLocation } from "react-router-dom";
 import { computeProjectStatistics, computeWorkspaceStatistics } from "../core/statistics.ts";
 import type { Task } from "../types/index.ts";
 import Statistics from "../web/components/Statistics.tsx";
+import {
+	BottlenecksTabView,
+	PortfolioTabView,
+	WorkloadAndHotspotsTabView,
+} from "../web/components/StatisticsSections.tsx";
 import { ActivityHeatmap } from "../web/components/charts/ActivityHeatmap.tsx";
 import { I18nProvider, useI18n } from "../web/contexts/I18nContext.tsx";
 import { apiClient } from "../web/lib/api.ts";
@@ -200,6 +205,12 @@ describe("Web Statistics Studio 2.0", () => {
 			});
 			expect(document.body.textContent).toContain("Core Loop rigor");
 			expect(document.body.textContent).toContain("Acceptance criteria");
+			// The task list after the Core Loop boxes is named by its caption.
+			const unplannedList = [...document.querySelectorAll("ul")].find((list) => {
+				const captionId = list.getAttribute("aria-labelledby");
+				return captionId && document.getElementById(captionId)?.textContent === "Unplanned in-progress";
+			});
+			expect(unplannedList?.textContent).toContain("BACK-2");
 
 			// Switch to Workload & hotspots tab (shows concurrent collision on src/core)
 			const workloadTab = [...document.querySelectorAll("button[role='tab']")].find((btn) =>
@@ -208,7 +219,7 @@ describe("Web Statistics Studio 2.0", () => {
 			await act(async () => {
 				workloadTab?.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
 			});
-			expect(document.body.textContent).toContain("Concurrent file collisions");
+			expect(document.body.textContent).toContain("File collisions");
 			expect(document.body.textContent).toContain("src/core");
 
 			// Switch window to 90d
@@ -229,20 +240,31 @@ describe("Web Statistics Studio 2.0", () => {
 			scopePath: "/ws",
 			referenceDate: new Date("2026-12-08T12:00:00Z"),
 			nodes: [
+				{ id: "new", name: "New service", path: "/ws/new", projectInput: { tasks: [] } },
 				{
 					id: "api",
 					name: "API Service",
 					path: "/ws/api",
 					relativePath: "api",
 					treePath: "api",
-					projectInput: { projectId: "api", projectName: "API Service", tasks: sampleTasks },
+					projectInput: { projectId: "api", projectName: "API Service", tasks: sampleTasks.slice(0, 3) },
+				},
+				{
+					id: "support",
+					name: "Support group",
+					path: "/ws/support",
+					treePath: "support",
+					isSuperproject: true,
+					children: ["docs-app"],
 				},
 				{
 					id: "docs-app",
 					name: "Docs Portal",
-					path: "/ws/docs-app",
-					relativePath: "docs-app",
-					treePath: "docs-app",
+					parentId: "support",
+					ancestors: [{ id: "support", name: "Support group" }],
+					path: "/ws/support/docs-app",
+					relativePath: "support/docs-app",
+					treePath: "support/docs-app",
 					projectInput: {
 						projectId: "docs-app",
 						projectName: "Docs Portal",
@@ -273,7 +295,7 @@ describe("Web Statistics Studio 2.0", () => {
 							workspaceMode
 							statuses={["To Do", "In Progress", "Done"]}
 							headerTitle="Super Workspace statistics"
-							headerCount="2 projects"
+							headerCount="3 projects"
 						/>
 					</MemoryRouter>,
 				);
@@ -281,14 +303,190 @@ describe("Web Statistics Studio 2.0", () => {
 
 			expect(document.body.textContent).toContain("Super Workspace statistics");
 			expect(document.body.textContent).toContain("Projects health & velocity");
-			expect(document.body.textContent).toContain("Portfolio volume & health");
-			expect(document.body.textContent).toContain("API Service");
 			expect(document.body.textContent).toContain("Docs Portal");
-			// Treemap sizes strictly by openTasks > 0, so completed-only Docs Portal (0 open) does not claim treemap area
-			const treemapTiles = [...document.querySelectorAll("[role='listitem']")];
-			expect(treemapTiles).toHaveLength(1);
-			expect(treemapTiles[0]?.textContent).toContain("API Service");
+			const newProject = document.querySelector('a[href="/projects/new/statistics"]')?.closest("li");
+			expect(newProject?.textContent).toContain("No tasks");
+			const apiTasks = document.querySelector('a[href="/projects/api/tasks"]');
+			expect(apiTasks?.textContent).toContain("2/3 open");
+			expect(apiTasks?.textContent).toContain("33% done");
+			// The waiting count and the lead time say what they are, as a tooltip and to screen readers.
+			const apiRow = apiTasks?.closest("li");
+			const waiting = apiRow?.querySelector<HTMLAnchorElement>('a[href$="needsFeedback=true"]');
+			expect(waiting?.title).toBe("Waiting on you");
+			expect(waiting?.getAttribute("aria-label")).toBe(`Waiting on you ${waiting?.textContent?.replace("? ", "")}`);
+			const leadTime = apiRow?.querySelector<HTMLElement>('[title="Median lead time"]');
+			expect(leadTime?.textContent).toMatch(/^Median lead time \d+d$/);
+			// The period selector stays on Portfolio.
+			expect([...document.querySelectorAll("button")].some((button) => button.textContent === "30d")).toBe(true);
+
+			// Only projects with open work get a tile. The details must be available even when a tile is small.
+			const tiles = document.querySelectorAll('ul[aria-label="Open tasks by project"] a');
+			expect(tiles).toHaveLength(1);
+			expect(tiles[0]?.getAttribute("href")).toBe("/projects/api/statistics");
+			const label = tiles[0]?.getAttribute("aria-label");
+			expect(label).toContain("API Service");
+			expect(label).toContain("2 open");
+			expect(label).toContain("0 ready");
+			expect(label).toContain("33% completed");
+
+			// The parent rolls up its completed child. Only the child contributes to the filter count.
+			const complete = [...document.querySelectorAll("button")].find((item) => item.textContent === "Complete 1");
+			expect(complete).toBeDefined();
+			await act(async () => complete?.click());
+			expect(document.body.textContent).toContain("Docs Portal");
+			expect(document.body.textContent).not.toContain("Support group");
+			expect(document.body.textContent).not.toContain("API Service");
+
+			// All counts projects like the header ("3 projects") but still lists the parent row.
+			const all = [...document.querySelectorAll("button")].find((item) => item.textContent === "All 3");
+			expect(all).toBeDefined();
+			await act(async () => all?.click());
+			expect(document.body.textContent).toContain("Support group");
+
+			// A project has its own router. The browser must load it for both the row and its tile.
+			const destinations: string[] = [];
+			document.addEventListener("click", (event) => {
+				const link = event.target as HTMLAnchorElement;
+				if (!event.defaultPrevented) destinations.push(link.pathname + link.search);
+				event.preventDefault();
+			});
+			await act(async () => {
+				for (const link of document.querySelectorAll<HTMLAnchorElement>('a[href^="/projects/api/"]')) {
+					link.click();
+				}
+			});
+			expect(destinations.sort()).toEqual([
+				"/projects/api/statistics",
+				"/projects/api/statistics",
+				"/projects/api/tasks",
+				"/projects/api/tasks?needsFeedback=true",
+			]);
 			expect(wsFetchSpy).toHaveBeenCalledWith({ scopeId: undefined, windowDays: null });
+		} finally {
+			wsFetchSpy.mockRestore();
+		}
+	});
+
+	it("gives the workspace's and a parent's own open tasks a tile, so the tiles add up to the open count", async () => {
+		const openTask = (id: string): Task => ({
+			id,
+			title: `Open ${id}`,
+			status: "To Do",
+			assignee: [],
+			labels: [],
+			dependencies: [],
+			createdDate: "2026-12-01",
+		});
+		const snapshot = computeWorkspaceStatistics({
+			scopeName: "Orbit",
+			scopePath: "/ws",
+			referenceDate: new Date("2026-12-08T12:00:00Z"),
+			rootInput: { tasks: [openTask("ORB-1")] },
+			nodes: [
+				{
+					id: "commerce",
+					name: "Commerce",
+					path: "/ws/commerce",
+					treePath: "commerce",
+					isSuperproject: true,
+					hasOwnRecords: true,
+					children: ["shop"],
+					projectInput: { tasks: [openTask("COM-1")] },
+				},
+				{
+					id: "shop",
+					name: "Shop",
+					parentId: "commerce",
+					ancestors: [{ id: "commerce", name: "Commerce" }],
+					path: "/ws/commerce/shop",
+					treePath: "commerce/shop",
+					projectInput: { tasks: [openTask("SHOP-1"), openTask("SHOP-2")] },
+				},
+			],
+		});
+
+		setupDom();
+		await act(async () => {
+			activeRoot?.render(
+				<MemoryRouter>
+					<PortfolioTabView snapshot={snapshot} />
+				</MemoryRouter>,
+			);
+		});
+
+		// A tile's label, also its tooltip, starts with "<project lineage> · <count> open".
+		const tiles = [...document.querySelectorAll('ul[aria-label="Open tasks by project"] a')]
+			.map((tile) => {
+				const [lineage = "", open = ""] = (tile.getAttribute("aria-label") ?? "").split(" · ");
+				return { lineage, open: Number.parseInt(open, 10), href: tile.getAttribute("href") };
+			})
+			.sort((a, b) => a.lineage.localeCompare(b.lineage));
+		// The root's tile opens the root's own Statistics, not the workspace's.
+		expect(tiles).toEqual([
+			{ lineage: "Commerce", open: 1, href: "/projects/commerce/statistics" },
+			{ lineage: "Commerce / Shop", open: 2, href: "/projects/shop/statistics" },
+			{ lineage: "Orbit", open: 1, href: "/projects/@root/statistics" },
+		]);
+		expect(tiles.reduce((sum, tile) => sum + tile.open, 0)).toBe(snapshot.summary.openTasks);
+	});
+
+	it("loads the workspace's record pages and leads Open drafts to the Overview", async () => {
+		const today = new Date().toISOString().slice(0, 10);
+		const draft: Task = {
+			id: "DRAFT-1",
+			title: "Parked idea",
+			status: "Draft",
+			assignee: [],
+			labels: [],
+			dependencies: [],
+			createdDate: today,
+		};
+		const wsSnapshot = computeWorkspaceStatistics({
+			scopeName: "Workspace",
+			scopePath: "/ws",
+			nodes: [
+				{
+					id: "api",
+					name: "API Service",
+					path: "/ws/api",
+					projectInput: { projectId: "api", projectName: "API Service", tasks: [], drafts: [draft] },
+				},
+			],
+		});
+		const wsFetchSpy = spyOn(apiClient, "fetchWorkspaceStatistics").mockResolvedValue(wsSnapshot);
+
+		try {
+			setupDom();
+			await act(async () => {
+				activeRoot?.render(
+					<MemoryRouter initialEntries={["/statistics?tab=pulse"]}>
+						<Statistics workspaceMode statuses={["To Do", "In Progress", "Done"]} />
+					</MemoryRouter>,
+				);
+			});
+			const openDrafts = [...document.querySelectorAll("a")].find((a) => a.textContent === "Open drafts");
+			expect(openDrafts?.getAttribute("href")).toBe("/");
+
+			const openTab = async (name: string) => {
+				const tab = [...document.querySelectorAll("button[role='tab']")].find((item) => item.textContent?.includes(name));
+				await act(async () => tab?.dispatchEvent(new window.MouseEvent("click", { bubbles: true })));
+			};
+			await openTab("Bottlenecks");
+			const proposed = [...document.querySelectorAll("a")].find((a) => a.textContent?.endsWith("Proposed decisions"));
+			expect(proposed?.getAttribute("href")).toBe("/workspace/decisions?status=proposed");
+
+			await openTab("Delivery");
+			const decisions = [...document.querySelectorAll("a")].find((a) => a.textContent === "Decisions");
+			expect(decisions?.getAttribute("href")).toBe("/workspace/decisions");
+
+			// Workspace decisions have their own router, so the browser must load the page.
+			let loadedByBrowser = false;
+			document.addEventListener("click", (event) => {
+				loadedByBrowser = !event.defaultPrevented;
+				event.preventDefault();
+			});
+			await act(async () => decisions?.click());
+			expect(loadedByBrowser).toBe(true);
 		} finally {
 			wsFetchSpy.mockRestore();
 		}
@@ -392,6 +590,220 @@ describe("Web Statistics Studio 2.0", () => {
 
 			const readyLink = [...document.querySelectorAll("a")].find((a) => a.textContent?.includes("Ready now"));
 			expect(readyLink?.getAttribute("href")).toBe("/tasks?ready=true");
+		} finally {
+			fetchSpy.mockRestore();
+		}
+	});
+
+	it("lists unblockers in core order and marks only the blocked one as blocked", async () => {
+		const task = (id: string, title: string, dependencies: string[] = [], status = "To Do"): Task => ({
+			id,
+			title,
+			status,
+			assignee: [],
+			labels: [],
+			dependencies,
+			createdDate: "2026-12-01",
+		});
+		const statuses = ["To Do", "In Progress", "Done"];
+		const snapshot = computeProjectStatistics({
+			statuses,
+			tasks: [
+				task("T-1", "Ready root"),
+				task("T-2", "Middle step", ["T-1"]),
+				task("T-3", "Leaf A", ["T-2"]),
+				task("T-4", "Leaf B", ["T-2"]),
+				task("T-5", "Started early", ["T-1"], "In Progress"),
+				task("T-6", "Needs both", ["T-5", "T-2"]),
+			],
+		});
+
+		setupDom();
+		await act(async () => {
+			activeRoot?.render(
+				<MemoryRouter>
+					<BottlenecksTabView snapshot={snapshot} statuses={statuses} workspaceMode={false} />
+				</MemoryRouter>,
+			);
+		});
+
+		const heading = [...document.querySelectorAll("h2")].find((h) => h.textContent === "Highest-leverage unblockers");
+		const rows = [...(heading?.closest("section")?.querySelectorAll("li") ?? [])];
+		const rowTexts = rows.map((row) => row.textContent ?? "");
+		expect(rowTexts.map((text) => text.slice(0, 3))).toEqual(["T-1", "T-5", "T-2"]);
+		expect(rowTexts[0]).toEndWith("Ready now");
+		expect(rowTexts[1]).toEndWith("In Progress");
+		expect(rowTexts[2]).toEndWith("Blocked");
+		const barColors = rows.map((row) => row.querySelector<HTMLElement>("div[style]")?.style.backgroundColor);
+		expect(barColors).toEqual(["var(--color-accent-strong)", "var(--color-accent-strong)", "var(--color-blocked)"]);
+	});
+
+	it("counts active collisions and predicted overlaps separately, with the active count matching Execution risk", async () => {
+		const statuses = ["To Do", "In Progress", "Done"];
+		const snapshot = computeProjectStatistics({
+			statuses,
+			referenceDate: new Date("2026-12-08T12:00:00Z"),
+			tasks: [
+				{
+					id: "T-1",
+					title: "Active work on the parser",
+					status: "In Progress",
+					assignee: ["@alice"],
+					labels: [],
+					dependencies: [],
+					createdDate: "2026-12-07",
+					updatedDate: "2026-12-08",
+					modifiedFiles: ["src/parser.ts"],
+				},
+				{
+					id: "T-2",
+					title: "Ready work on the same file",
+					status: "To Do",
+					assignee: [],
+					labels: [],
+					dependencies: [],
+					createdDate: "2026-12-07",
+					references: ["src/parser.ts"],
+				},
+			],
+		});
+		const fetchSpy = spyOn(apiClient, "fetchStatistics").mockResolvedValue(snapshot);
+		// The texts of the count chips beside the collision panel's title.
+		const panelCounts = (title: string) => {
+			const heading = [...document.querySelectorAll("h2")].find((h2) => h2.textContent === title);
+			return [...(heading?.parentElement?.querySelectorAll("span") ?? [])]
+				.filter((span) => span.children.length === 0)
+				.map((span) => span.textContent);
+		};
+
+		try {
+			setupDom();
+			await act(async () => {
+				activeRoot?.render(
+					<MemoryRouter initialEntries={["/statistics"]}>
+						<Statistics statuses={statuses} priorities={["high", "medium", "low"]} />
+					</MemoryRouter>,
+				);
+			});
+
+			const riskTitle = [...document.querySelectorAll("span")].find((span) => span.textContent === "Execution risk");
+			expect(riskTitle?.closest("a")?.querySelector("p")?.textContent).toStartWith("0 collisions");
+
+			const workloadTab = [...document.querySelectorAll("button[role='tab']")].find((btn) =>
+				btn.textContent?.includes("Workload"),
+			);
+			await act(async () => {
+				workloadTab?.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+			});
+
+			expect(panelCounts("File collisions")).toEqual(["0 active", "1 predicted"]);
+
+			// Languages that inflect the words take the singular for one: Spanish says "1 prevista", "0 activas".
+			await act(async () => {
+				activeRoot?.render(
+					<I18nProvider initialPreference="es">
+						<MemoryRouter>
+							<WorkloadAndHotspotsTabView snapshot={snapshot} />
+						</MemoryRouter>
+					</I18nProvider>,
+				);
+			});
+			expect(panelCounts("Colisiones de archivos")).toEqual(["0 activas", "1 prevista"]);
+		} finally {
+			fetchSpy.mockRestore();
+		}
+	});
+
+	it("words the Now block in the chosen language, with counts in the singular or plural the number needs", async () => {
+		const statuses = ["To Do", "In Progress", "Done"];
+		const inProgress = (id: string, extra: Partial<Task> = {}): Task => ({
+			id,
+			title: `Parser work ${id}`,
+			status: "In Progress",
+			assignee: ["@alice"],
+			labels: [],
+			dependencies: [],
+			createdDate: "2026-12-07",
+			updatedDate: "2026-12-08",
+			modifiedFiles: ["src/parser.ts"],
+			...extra,
+		});
+		// One collision pair, one open question, no proposed decision, one draft four days old.
+		const snapshot = computeProjectStatistics({
+			statuses,
+			referenceDate: new Date("2026-12-08T12:00:00Z"),
+			tasks: [
+				inProgress("T-1", { questions: [{ index: 1, body: "Which format?", createdDate: "2026-12-07" }] }),
+				inProgress("T-2"),
+			],
+			drafts: [
+				{
+					id: "DRAFT-1",
+					title: "Parked idea",
+					status: "Draft",
+					assignee: [],
+					labels: [],
+					dependencies: [],
+					createdDate: "2026-12-04",
+					rawContent: "",
+				},
+			],
+		});
+		const fetchSpy = spyOn(apiClient, "fetchStatistics").mockResolvedValue(snapshot);
+		const tileMeta = (title: string) =>
+			[...document.querySelectorAll("span")]
+				.find((span) => span.textContent === title)
+				?.closest("a, button")
+				?.querySelector("p")?.textContent;
+		// The Now block's own texts around the tiles, with the drafts row opened to show each draft's age.
+		const nowBlockTexts = async (heading: string) => {
+			const caption = [...document.querySelectorAll("h2")].find((h2) => h2.textContent === heading);
+			const draftsToggle = caption?.parentElement?.parentElement?.querySelector("button[aria-expanded]");
+			await act(async () => {
+				(draftsToggle as HTMLButtonElement | null)?.click();
+			});
+			const draftItem = draftsToggle?.parentElement?.parentElement?.querySelector("li");
+			return {
+				caption: caption?.nextElementSibling?.textContent,
+				draftsRow: [...(draftsToggle?.querySelectorAll("span") ?? [])].slice(1).map((span) => span.textContent),
+				openDraftsLink: draftsToggle?.nextElementSibling?.textContent,
+				draftAge: draftItem?.lastElementChild?.textContent,
+			};
+		};
+		const renderIn = async (locale: "en" | "fr") => {
+			await act(async () => {
+				activeRoot?.render(
+					<I18nProvider key={locale} initialPreference={locale}>
+						<MemoryRouter initialEntries={["/statistics"]}>
+							<Statistics statuses={statuses} priorities={["high", "medium", "low"]} />
+						</MemoryRouter>
+					</I18nProvider>,
+				);
+			});
+		};
+
+		try {
+			setupDom();
+			await renderIn("en");
+			expect(tileMeta("Waiting on you")).toBe("1 question · 0 decisions · 1 draft");
+			expect(tileMeta("Execution risk")).toBe("1 collision · 0 stale WIP · 0 overdue");
+			expect(await nowBlockTexts("Now")).toEqual({
+				caption: "Live board queue",
+				draftsRow: ["Drafts to triage (1)", "oldest 4d"],
+				openDraftsLink: "Open drafts",
+				draftAge: "4d",
+			});
+
+			// French takes the singular for 0 as well.
+			await renderIn("fr");
+			expect(tileMeta("En attente de vous")).toBe("1 question · 0 décision · 1 brouillon");
+			expect(tileMeta("Risque d'exécution")).toBe("1 collision · 0 inactive en cours · 0 en retard");
+			expect(await nowBlockTexts("Maintenant")).toEqual({
+				caption: "File du tableau en direct",
+				draftsRow: ["Brouillon à trier (1)", "plus ancien 4j"],
+				openDraftsLink: "Ouvrir les brouillons",
+				draftAge: "4j",
+			});
 		} finally {
 			fetchSpy.mockRestore();
 		}

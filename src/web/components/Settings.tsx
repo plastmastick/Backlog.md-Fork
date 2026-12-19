@@ -1,5 +1,6 @@
 import { type InputHTMLAttributes, type ReactNode, useEffect, useId, useState } from "react";
-import { BoardProjectFieldError, isValidPortNumber, isValidProjectName, parseBoardProjects } from "../../core/config-schema";
+import { BoardProjectFieldError, CRM_FIELDS, isValidPortNumber, isValidProjectName, parseBoardProjects } from "../../core/config-schema";
+import { useStandaloneLiveBoard } from "../contexts/WorkspaceContext";
 import type { BacklogConfig, BoardProject } from "../../types";
 import { isTaskTypeColor, taskTypeBadgeStyle } from "../../utils/board-metadata";
 import { getTaskTypeValues } from "../../utils/task-type-config";
@@ -13,7 +14,8 @@ import { TaskPrefix } from "./ProjectMark";
 import PropertySelect from "./PropertySelect";
 import StatusMark from "./StatusMark";
 import { SuccessToast } from "./SuccessToast";
-import { PRIMARY_BUTTON, SECONDARY_BUTTON } from "./TaskPageLayout";
+import { SECONDARY_BUTTON } from "./TaskPageLayout";
+import { Button } from "./ui";
 
 const DATE_FORMATS = ["yyyy-mm-dd", "dd/mm/yyyy", "mm/dd/yyyy"];
 const BOARD_PROJECT_FIELDS = [["key", "boardProject.key"], ["name", "boardProject.name"], ["code", "boardProject.code"]] as const;
@@ -24,7 +26,7 @@ function colorForType(colors: BacklogConfig["taskTypeColors"], type: string): st
 	return colors && Object.hasOwn(colors, type) ? colors[type] : undefined;
 }
 
-/** A text or number field of a setting. The form frames every field, as the dialog that creates a task does. */
+/** A text or number field of a setting. The form frames every field. */
 const FIELD = "property-field text-ink aria-invalid:border-blocked";
 
 /**
@@ -100,6 +102,7 @@ function validationErrorsOf(config: BacklogConfig): Record<string, FieldIssue> {
 
 const Settings = ({ saveConfig }: { saveConfig?: (payload: BacklogConfig) => Promise<BacklogConfig> }) => {
 	const { apiClient, canWrite } = useBrowserAccess();
+	const standalone = useStandaloneLiveBoard();
 	const { t } = useI18n();
 	const [config, setConfig] = useState<BacklogConfig | null>(null);
 	const [originalConfig, setOriginalConfig] = useState<BacklogConfig | null>(null);
@@ -143,6 +146,7 @@ const Settings = ({ saveConfig }: { saveConfig?: (payload: BacklogConfig) => Pro
 
 	const handleInputChange = <Field extends keyof BacklogConfig>(field: Field, value: BacklogConfig[Field]) => {
 		if (!config) return;
+		setShowSuccess(false);
 
 		setConfig({
 			...config,
@@ -172,7 +176,11 @@ const Settings = ({ saveConfig }: { saveConfig?: (payload: BacklogConfig) => Pro
 
 		try {
 			setSaving(true);
+			setShowSuccess(false);
 			const payload = configToSave(config);
+			for (const field of CRM_FIELDS) {
+				if (!standalone || (config[field] !== false) === (originalConfig[field] !== false)) delete payload[field];
+			}
 			const colors = Object.entries(config.taskTypeColors ?? {});
 			const originalColors = originalConfig.taskTypeColors;
 			if (colors.length === Object.keys(originalColors ?? {}).length &&
@@ -221,12 +229,12 @@ const Settings = ({ saveConfig }: { saveConfig?: (payload: BacklogConfig) => Pro
 				</p>
 			)}
 			<div className="flex gap-1.5">
-				<button type="button" onClick={handleCancel} disabled={!hasUnsavedChanges || saving} className={SECONDARY_BUTTON}>
+				<Button variant="secondary" onClick={handleCancel} disabled={!hasUnsavedChanges || saving}>
 					{t("common.cancel")}
-				</button>
-				<button type="button" onClick={handleSave} disabled={!hasUnsavedChanges || saving} className={PRIMARY_BUTTON}>
+				</Button>
+				<Button variant="primary" loading={saving} disabled={!hasUnsavedChanges} onClick={handleSave}>
 					{saving ? t("common.savingEllipsis") : t("common.save")}
-				</button>
+				</Button>
 			</div>
 		</div>
 	) : undefined;
@@ -469,6 +477,18 @@ const Settings = ({ saveConfig }: { saveConfig?: (payload: BacklogConfig) => Pro
 					</SettingRows>
 				</SettingsSection>
 
+				{standalone && (
+					<SettingsSection title={t("settings.crmExtensions")}>
+						<fieldset disabled={saving}>
+							<SettingRows>
+								{CRM_FIELDS.map((field) => (
+									<CheckboxSetting key={field} id={field} label={t(`settings.${field}`)}
+										checked={config[field] !== false} onChange={(checked) => handleInputChange(field, checked)} />
+								))}
+							</SettingRows>
+						</fieldset>
+					</SettingsSection>
+				)}
 				<SettingsSection title={t("settings.advancedSection")}>
 					<SettingRows>
 						<SettingRow label={t("settings.maxColumnWidth")} labelFor="maxColumnWidth">
@@ -594,7 +614,7 @@ interface SettingsPageProps {
 /**
  * The frame of every state of the page: the header, then one column at the left with a hairline between its sections.
  * From md up the header stays in place and only the column scrolls, as on the Tasks page, so Cancel and Save stay in
- * reach. The column frames every field of the form, as the dialog that creates a task does (data-framed-fields).
+ * reach. The column uses data-framed-fields to show borders on every control.
  */
 function SettingsPage({ toolbar, children }: SettingsPageProps) {
 	const { t } = useI18n();

@@ -122,6 +122,19 @@ describe("BacklogServer draft task endpoints", () => {
 		}
 	});
 
+	it("rejects multiline Definition of Done edits before removing checked items or changing notes", async () => {
+		await core.createTaskFromInput({ title: "Keep me", status: "Draft", definitionOfDoneAdd: ["Checked"] });
+		const url = "/api/tasks/DRAFT-1";
+		expect((await put(url, { definitionOfDoneCheck: [1], implementationNotes: "Keep these notes" })).status).toBe(200);
+		const before = await core.filesystem.loadDraft("DRAFT-1");
+		expect(before?.definitionOfDoneItems?.[0]?.checked).toBe(true);
+		for (const change of [{ definitionOfDoneAdd: ["a\nb"] }, { addDefinitionOfDone: [{ text: "invalid\r" }] }]) {
+			const result = await put(url, { ...change, definitionOfDoneRemove: [1], implementationNotes: "Lost" });
+			expect(result.status).toBe(400);
+			expect(await core.filesystem.loadDraft("DRAFT-1")).toEqual(before);
+		}
+	});
+
 	// Reporter flow from issue #915: create a draft, then edit it from the web Drafts page.
 	it("saves an edit to the second draft instead of reporting it as a missing task", async () => {
 		await core.createTaskFromInput({ title: "First draft", status: "Draft" });
@@ -165,6 +178,22 @@ describe("BacklogServer draft task endpoints", () => {
 
 		expect(await core.filesystem.loadDraft("DRAFT-1")).toBeNull();
 		expect((await request("/api/tasks/TASK-1")).status).toBe(200);
+	});
+
+	it("reports the changed records for both move buttons and status edits", async () => {
+		await core.createTaskFromInput({ title: "Work" });
+		await core.createTaskFromInput({ title: "Waiter", dependencies: ["TASK-1"] });
+		const post = async (path: string) => (await request(path, { method: "POST" })).json();
+		const report = (newId: string) => ({ newId, cleanedRecordIds: ["TASK-2"], notCleaned: [] });
+		expect(await post("/api/tasks/TASK-1/demote")).toMatchObject(report("DRAFT-1"));
+		expect(await post("/api/drafts/DRAFT-1/promote")).toMatchObject(report("TASK-3"));
+		expect(await (await put("/api/tasks/TASK-3", { status: "Draft" })).json()).toMatchObject({
+			linkChanges: report("DRAFT-1"),
+		});
+		expect(await (await put("/api/tasks/DRAFT-1", { status: "To Do" })).json()).toMatchObject({
+			linkChanges: report("TASK-3"),
+		});
+		expect((await core.filesystem.loadTask("TASK-2"))?.dependencies).toEqual(["TASK-3"]);
 	});
 
 	it("reports 409 when promotion contends with a held draft lock", async () => {
@@ -348,8 +377,8 @@ describe("BacklogServer draft task endpoints", () => {
 		expect((await request(`/api/tasks/${upstream.id}/archive`, { method: "POST" })).status).toBe(200);
 		const deleteTaskResponse = await request(`/api/tasks/${upstream.id}/delete`, { method: "POST" });
 		expect(deleteTaskResponse.status).toBe(200);
-		expect((await deleteTaskResponse.json()) as { cleanedTaskIds: string[] }).toMatchObject({
-			cleanedTaskIds: [dependent.id],
+		expect((await deleteTaskResponse.json()) as { cleanedRecordIds: string[] }).toMatchObject({
+			cleanedRecordIds: [dependent.id],
 		});
 
 		// Draft archive, list?archived=true, restore, and delete via HTTP
@@ -366,8 +395,14 @@ describe("BacklogServer draft task endpoints", () => {
 		expect((await request(`/api/drafts/${createdDraft.id}/restore`, { method: "POST" })).status).toBe(200);
 		expect((await (await request("/api/drafts")).json()) as Task[]).toHaveLength(1);
 
+		await core.updateTaskFromInput(dependent.id, { addDependencies: [createdDraft.id] });
 		expect((await request(`/api/tasks/${createdDraft.id}/archive`, { method: "POST" })).status).toBe(200);
-		expect((await request(`/api/drafts/${createdDraft.id}/delete`, { method: "POST" })).status).toBe(200);
+		const deleteDraftResponse = await request(`/api/drafts/${createdDraft.id}/delete`, { method: "POST" });
+		expect(deleteDraftResponse.status).toBe(200);
+		expect((await deleteDraftResponse.json()) as { cleanedRecordIds: string[] }).toMatchObject({
+			cleanedRecordIds: [dependent.id],
+		});
 		expect((await (await request("/api/drafts?archived=true")).json()) as Task[]).toHaveLength(0);
+		expect((await core.filesystem.loadTask(dependent.id))?.dependencies).toEqual([]);
 	});
 });

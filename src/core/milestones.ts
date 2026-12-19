@@ -1,6 +1,7 @@
 import { rename as moveFile } from "node:fs/promises";
 import type { Milestone, Task } from "../types/index.ts";
 import { normalizeDueDate } from "../utils/due-date.ts";
+import { formatVacatedIdCleanupMessage, type VacatedIdCleanupReport } from "../utils/task-links.ts";
 import { formatUtcDateForDisplay } from "../utils/utc-date-display.ts";
 import type { Core } from "./backlog.ts";
 import {
@@ -29,6 +30,7 @@ export {
 	findMilestoneRestoreConflict,
 	getMilestoneLabel,
 	hasMilestoneTitleAliasCollision,
+	listsNoMilestoneBucket,
 	type MilestoneCapabilities,
 	type MilestoneRef,
 	milestoneKey,
@@ -575,7 +577,7 @@ export class MilestoneHandlers {
 		};
 	}
 
-	async deleteMilestone(args: MilestoneDeleteArgs): Promise<MilestoneLifecycleResult> {
+	async deleteMilestone(args: MilestoneDeleteArgs): Promise<MilestoneLifecycleResult & VacatedIdCleanupReport> {
 		const name = normalizeMilestoneName(args.name);
 		if (!name) {
 			throw new MilestoneOperationError("Milestone name cannot be empty.", "VALIDATION_ERROR");
@@ -593,9 +595,9 @@ export class MilestoneHandlers {
 			throw new MilestoneOperationError(`Archived milestone not found: "${name}"`, "NOT_FOUND");
 		}
 
-		return {
-			milestone: result.milestone,
-			message: `Deleted archived milestone "${result.milestone.title}" (${result.milestone.id}).`,
-		};
+		const { milestone, cleanedRecordIds, notCleaned } = result;
+		const deleted = `Deleted archived milestone "${milestone.title}" (${milestone.id}).`;
+		const cleanup = formatVacatedIdCleanupMessage(milestone.id, result);
+		return { milestone, cleanedRecordIds, notCleaned, message: cleanup ? `${deleted}\n${cleanup}` : deleted };
 	}
 }

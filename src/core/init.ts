@@ -1,3 +1,4 @@
+import { basename } from "node:path";
 import {
 	type AgentInstructionWriteResult,
 	addAgentInstructions,
@@ -10,6 +11,11 @@ import { normalizeBrowserHostname } from "../utils/browser-host.ts";
 import { getTaskPrefixError } from "../utils/prefix-config.ts";
 import type { Core } from "./backlog.ts";
 import { applyFilesystemOnlyCascade } from "./config-schema.ts";
+
+/** At a filesystem root the folder name is empty, so the user must supply one. */
+export function defaultProjectName(folder: string, config?: BacklogConfig | null): string {
+	return config?.projectName || basename(folder);
+}
 
 export function formatAgentInstructionResults(results: AgentInstructionWriteResult[]): string {
 	const labels: Array<[AgentInstructionWriteResult["action"], string]> = [
@@ -103,7 +109,6 @@ export async function initializeProject(
 			normalizedAdvancedConfig.activeBranchDays ?? existingConfig?.activeBranchDays ?? d.activeBranchDays,
 		defaultPort: normalizedAdvancedConfig.defaultPort ?? existingConfig?.defaultPort ?? d.defaultPort,
 		autoOpenBrowser: normalizedAdvancedConfig.autoOpenBrowser ?? existingConfig?.autoOpenBrowser ?? d.autoOpenBrowser,
-		taskResolutionStrategy: existingConfig?.taskResolutionStrategy || "most_recent",
 		prefixes: existingConfig?.prefixes || {
 			task: normalizedAdvancedConfig.taskPrefix || "task",
 		},
@@ -184,6 +189,10 @@ export async function initializeProject(
 		core.filesystem.setBacklogDirectory(selectedBacklogDirectory);
 		core.filesystem.setConfigLocation(effectiveConfigLocation);
 		await core.filesystem.ensureBacklogStructure();
+		// An existing collection needs the same review as an older project.
+		const unreadable: string[] = [];
+		const existingDocs = await core.filesystem.listDocuments(unreadable);
+		config.autoAssignDocumentIds = !unreadable.length && !existingDocs.some((doc) => doc.kind === "file");
 		await core.filesystem.saveConfig(config);
 		await core.ensureConfigLoaded();
 	}

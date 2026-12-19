@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { needsCompletionOverride } from '../../core/task-completion';
 import { type BoardStatusGroup, type Milestone, type Task } from '../../types';
 import { type ReorderTaskPayload } from '../lib/api';
 import {
@@ -204,16 +205,19 @@ const Board: React.FC<BoardProps> = ({
       );
     if (landsWhereItAlreadyIs) return;
 
+    const force = selectedTasks.some((task) => needsCompletionOverride(task, targetStatus, statuses, task.status));
+    if (force && !window.confirm(t('taskDetails.confirmIncomplete'))) return;
     clearSelection();
     setBatchMoveStatus('');
-    await moveTasks(taskIds, targetStatus, targetMilestone, selectedTasks[0]);
+    await moveTasks(taskIds, targetStatus, targetMilestone, selectedTasks[0], force);
   };
 
-  const moveTasks = async (taskIds: string[], targetStatus: string, targetMilestone?: string | null, requestTask?: Task) => {
+  const moveTasks = async (taskIds: string[], targetStatus: string, targetMilestone?: string | null, requestTask?: Task, force = false) => {
     try {
       const result = await apiClient.moveTasks({
         taskIds,
         targetStatus,
+        ...(force && { force }),
         ...(targetMilestone !== undefined ? { targetMilestone } : {}),
       });
       const requested = new Set(taskIds.map((id) => canonicalTaskId(id)));
@@ -246,14 +250,18 @@ const Board: React.FC<BoardProps> = ({
     const task = resolution.status === 'found' ? resolution.task : undefined;
     if (task && resolveStatus(task.status) === status &&
         (targetMilestone === undefined || laneMilestone(task.milestone) === laneMilestone(targetMilestone))) return;
-    void moveTasks([id], status, targetMilestone, task);
+    const force = task && needsCompletionOverride(task, status, statuses, task.status);
+    if (force && !window.confirm(t('taskDetails.confirmIncomplete'))) return;
+    void moveTasks([id], status, targetMilestone, task, force);
   };
 
   const handleTaskReorder = async (payload: ReorderTaskPayload) => {
     try {
       const requestResolution = resolveTaskById(tasks, payload.taskId);
       const requestTask = requestResolution.status === 'found' ? requestResolution.task : undefined;
-      const result = await apiClient.reorderTask(payload);
+      const force = requestTask && needsCompletionOverride(requestTask, payload.targetStatus, statuses, requestTask.status);
+      if (force && !window.confirm(t('taskDetails.confirmIncomplete'))) return;
+      const result = await apiClient.reorderTask(force ? { ...payload, force } : payload);
       if (requestTask && onTasksUpdated) {
         onTasksUpdated(result.changedTasks ?? [result.task], requestTask);
       } else if (onRefreshData) await onRefreshData();

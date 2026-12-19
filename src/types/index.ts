@@ -1,4 +1,6 @@
 export type TaskStatus = string;
+/** Which list owns a task. A task in its final workflow status can still be active on the board. */
+export type TaskRecordState = "active" | "completed" | "archived";
 
 /**
  * How a multi-label filter is combined. Interactive multi-select pickers use "any" so adding a
@@ -60,6 +62,61 @@ export interface TaskCommentInput {
 	createdDate?: string;
 }
 
+export const TASK_FIELDS = [
+	"status",
+	"assignee",
+	"labels",
+	"content",
+	"projectKey",
+	"taskAuthor",
+	"taskAnalyst",
+	"taskDeveloper",
+	"taskTester",
+	"jiraKey",
+] as const;
+export type TaskField = (typeof TASK_FIELDS)[number];
+export type TaskFieldTimes = Partial<Record<TaskField, string>>;
+
+/** Checklist items by their 1-based number in the list as the command saved it. A later removal renumbers the list. */
+export interface ChecklistItemNumbers {
+	/** Acceptance criteria. */
+	ac?: number[];
+	/** Definition of Done items. */
+	dod?: number[];
+}
+
+/**
+ * One Backlog command that put a task on the board or changed its status or checkboxes. The rules
+ * that write entries live in `src/core/workflow-history.ts`. An entry never names who ran the command.
+ */
+export interface WorkflowHistoryEntry {
+	/** When the command saved the task, UTC to the second. */
+	at: string;
+	/**
+	 * The status before a status change. Absent when the task entered the board (created, or promoted
+	 * from a draft) and on entries that only change checkboxes.
+	 */
+	from?: string;
+	/** The status after the change. Present only when the status changed or the task entered the board. */
+	status?: string;
+	checked?: ChecklistItemNumbers;
+	unchecked?: ChecklistItemNumbers;
+}
+
+export interface RecordSource {
+	revision?: string;
+	branch: string;
+	commit?: string;
+	worktree?: string;
+	path: string;
+}
+
+export interface SourceDependency {
+	id: string;
+	status: TaskStatus;
+	archived: boolean;
+}
+
 export interface TaskRoles {
 	taskAuthor?: string | null;
 	taskAnalyst?: string | null;
@@ -74,6 +131,21 @@ export interface TaskStageEntry {
 }
 
 export interface Task extends TaskRoles {
+	/** Display values on browser rows. Body sections are available on a single-record read. */
+	rowSummary?: {
+		commentCount: number;
+		acceptance: { checked: number; total: number } | null;
+		openQuestion?: { question: Pick<TaskQuestion, "index" | "createdDate" | "body">; more: number };
+		completionLine?: string;
+	};
+	/** Status in the source that declares the dependency. A null value means missing or ambiguous. */
+	sourceDependencies?: Record<string, SourceDependency | null>;
+	/** Only explicit changes are written to Markdown. Resolved views may also carry inferred times. */
+	fieldUpdatedAt?: TaskFieldTimes;
+	/** Present only on a view, never copied to a Markdown file. */
+	fieldSources?: Partial<Record<TaskField, RecordSource>>;
+	/** Local dependency facts when the displayed version differs. Null means no local file. */
+	checkoutDependency?: Pick<Task, "id" | "title" | "status" | "dependencies"> | null;
 	id: string;
 	/** Internal record identity, independent of the reusable task ID. */
 	taskGeneration?: string;
@@ -124,6 +196,11 @@ export interface Task extends TaskRoles {
 	source?: "local" | "remote" | "archived" | "local-branch";
 	/** Optional per-task callback command to run on status change (overrides global config) */
 	onStatusChange?: string;
+	/**
+	 * Stored as `workflow_history`, oldest first; absent when nothing was recorded. A task shown from
+	 * several branches lists the entries of every copy, but a save keeps only its own file's entries.
+	 */
+	workflowHistory?: WorkflowHistoryEntry[];
 }
 
 export interface MilestoneBucket {
@@ -162,6 +239,7 @@ export function isReadOnlyTask(task: Task): boolean {
 }
 
 export interface TaskCreateInput extends TaskRoles {
+	force?: boolean;
 	title: string;
 	projectKey?: string;
 	dueDate?: string;
@@ -195,6 +273,8 @@ export type TaskActivityEntry =
 
 export interface TaskUpdateInput extends TaskRoles, Pick<Task, "jiraKey" | "jiraTitle"> {
 	functionalSummary?: string;
+	force?: boolean;
+	takeOver?: string;
 	expectedRevision?: string;
 	projectKey?: string;
 	title?: string;
@@ -222,6 +302,8 @@ export interface TaskUpdateInput extends TaskRoles, Pick<Task, "jiraKey" | "jira
 	addDecisions?: string[];
 	removeDecisions?: string[];
 	modifiedFiles?: string[];
+	addModifiedFiles?: string[];
+	removeModifiedFiles?: string[];
 	implementationPlan?: string;
 	appendImplementationPlan?: string[];
 	clearImplementationPlan?: boolean;
@@ -283,11 +365,20 @@ export interface DecisionUpdateInput {
 }
 
 export interface DecisionSourceQuestion {
+	projectId?: string;
 	taskId: string;
 	index: number;
 }
 
+export interface PendingPromotion {
+	sourceHash: string;
+	sourceFile: string;
+	/** Project-relative file names and their expected contents after rewriting links, for Git retries. */
+	linkHashes?: Record<string, string>;
+}
+
 export interface Decision {
+	recordSource?: RecordSource;
 	/** Shared with the answered question when its project decision is published. */
 	promotionId?: string;
 	/** The task answer that originated this decision, if it was promoted. */
@@ -296,7 +387,7 @@ export interface Decision {
 	sourceProject?: string;
 	sourceDecisionId?: string;
 	/** Source revision present on the destination between publishing a workspace move and consuming the project file. */
-	pendingPromotion?: { sourceHash: string; sourceFile: string };
+	pendingPromotion?: PendingPromotion;
 	id: string;
 	title: string;
 	date: string;
@@ -350,12 +441,15 @@ export type ManagedDocument = DocumentFields & {
 	path?: string;
 	sourceProject?: string;
 	sourceDocumentId?: string;
-	pendingPromotion?: { sourceHash: string; sourceFile: string };
+	pendingPromotion?: PendingPromotion;
 };
 export type MarkdownDocumentFile = DocumentFields & { kind: "file"; id: ""; path: string };
 export type Document = ManagedDocument | MarkdownDocumentFile;
 
 interface DocumentFields {
+	recordSource?: RecordSource;
+	/** Excluded files still own their IDs on disk. */
+	excludedFromBacklog?: boolean;
 	title: string;
 	createdDate: string;
 	updatedDate?: string;
@@ -384,6 +478,7 @@ export interface DocumentUpdateInput {
 	id: string;
 	selectorKind?: DocumentSelectorKind;
 	content?: string;
+	clearContent?: boolean;
 	title?: string;
 	path?: string | null;
 	labels?: string[];
@@ -594,11 +689,14 @@ export interface BacklogConfig {
 	defaultStatus?: string;
 	dateFormat: string;
 	maxColumnWidth?: number;
-	taskResolutionStrategy?: "most_recent" | "most_progressed";
 	defaultEditor?: string;
 	autoOpenBrowser?: boolean;
 	/** YAML-only option for hiding draft shortcuts on a standalone live board. */
 	webHideDraftActions?: boolean;
+	webShowTracker?: boolean;
+	webShowUsers?: boolean;
+	webShowReleases?: boolean;
+	webShowStageDurations?: boolean;
 	defaultPort?: number;
 	/** Manually configured browser listening hostname. Defaults to 127.0.0.1; remote interfaces expose the unauthenticated API. */
 	browserHostname?: string;
@@ -613,8 +711,9 @@ export interface BacklogConfig {
 	zeroPaddedIds?: number;
 	includeDateTimeInDates?: boolean; // Whether to include time in new dates
 	bypassGitHooks?: boolean;
+	autoAssignDocumentIds?: boolean;
 	checkActiveBranches?: boolean; // Check task states across active branches (default: true)
-	activeBranchDays?: number; // How many days a branch is considered active (default: 30)
+	activeBranchDays?: number; // Maximum branch age in days. Zero includes all branches.
 	/** Project-relative backlog folder when config is stored at project root in backlog.config.yml. */
 	backlogDirectory?: string;
 	/** Global callback command to run on any task status change. Supports $TASK_ID, $OLD_STATUS, $NEW_STATUS, $TASK_TITLE variables. */

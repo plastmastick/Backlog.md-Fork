@@ -1,10 +1,11 @@
 import React from 'react';
 import { type Task } from '../../types';
-import { unansweredQuestions } from '../../utils/task-questions';
+import { openQuestionCount as countOpenQuestions } from '../../utils/task-questions';
 import { useI18n } from '../contexts/I18nContext';
 import { useBoardTaskLabeler } from '../contexts/ProjectContext';
 import { readSubtaskLevel, type SubtaskLevels, type TaskNesting } from '../lib/task-nesting';
-import AcceptanceCriteriaProgress, { getAcceptanceCriteriaProgressCounts } from './AcceptanceCriteriaProgress';
+import { getAcceptanceCriteriaProgressCounts } from '../../core/task-detail';
+import AcceptanceCriteriaProgress from './AcceptanceCriteriaProgress';
 import OpenQuestionsMark from './OpenQuestionsMark';
 import PriorityBars from './PriorityBars';
 import StoredDate from './StoredDate';
@@ -14,6 +15,7 @@ import TaskBranch from './TaskBranch';
 import TaskLastChange from './TaskLastChange';
 import TaskLink, { isTaskOpeningClick } from './TaskLink';
 import TaskTags from './TaskTags';
+import { CalendarIcon } from './ui/icons';
 
 interface TaskCardProps {
   task: Task;
@@ -103,7 +105,8 @@ const TaskCard: React.FC<TaskCardProps> = ({
 
   // Check if task is from another branch (read-only)
   const isFromOtherBranch = Boolean(task.branch);
-  const openQuestionCount = unansweredQuestions(task).length;
+  const openQuestionCount = countOpenQuestions(task);
+  const commentCount = task.rowSummary?.commentCount ?? task.comments?.length ?? 0;
   const acceptanceCriteriaProgress = getAcceptanceCriteriaProgressCounts(task);
   // The title link is how the keyboard and screen readers reach the card, so its name also says what the marks of the
   // header show.
@@ -276,19 +279,16 @@ const TaskCard: React.FC<TaskCardProps> = ({
             </span>
             {task.dueDate && (
               <span className="inline-flex items-center gap-1">
-                <svg viewBox="0 0 16 16" className="size-3 shrink-0 text-ink-3" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden="true">
-                  <rect x="2.5" y="3.5" width="11" height="10" rx="1.5" />
-                  <path d="M5.5 2v2.5M10.5 2v2.5M2.5 6.5h11" strokeLinecap="round" />
-                </svg>
+                <CalendarIcon className="size-3 shrink-0 text-ink-3" />
                 <span>{`${t('common.duePrefix')} `}<StoredDate value={task.dueDate} dateFormat={dateFormat} /></span>
               </span>
             )}
-            {(task.comments?.length ?? 0) > 0 && (
+            {commentCount > 0 && (
               <span className="inline-flex items-center gap-1 font-mono tabular-nums text-ink-3">
                 <svg viewBox="0 0 16 16" className="size-3 shrink-0" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" aria-hidden="true">
                   <path d="M3 3.5h10a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H6.5L3.5 14v-2.5H3a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1Z" />
                 </svg>
-                <span>{task.comments?.length}</span>
+                <span>{commentCount}</span>
               </span>
             )}
             {task.branch && <TaskBranch branch={task.branch} />}
