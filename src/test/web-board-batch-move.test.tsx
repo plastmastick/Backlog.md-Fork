@@ -319,11 +319,7 @@ describe("Local column sorting", () => {
 
 /** Milestone view renders one column per status per lane, so the column has to be found inside its lane. */
 const getLaneColumn = (container: HTMLElement, laneLabel: string, status: string): HTMLElement => {
-	const lane = Array.from(container.querySelectorAll("h3")).find(
-		(heading) => heading.textContent?.trim() === laneLabel,
-	);
-	expect(lane).toBeTruthy();
-	const laneRoot = lane?.closest("[role='group']") as HTMLElement | null;
+	const laneRoot = container.querySelector(`[role='group'][aria-label='${laneLabel}']`);
 	expect(laneRoot).toBeTruthy();
 	const column = Array.from((laneRoot as HTMLElement).querySelectorAll("h3"))
 		.find((heading) => heading.textContent === status)
@@ -829,6 +825,28 @@ describe("Web board batch move", () => {
 		expect(selectedCardIds(container)).toEqual(["TASK-1"]);
 	});
 
+	it("removes cards hidden by the completed group from a batch, keeping unassigned work visible", async () => {
+		const container = renderMilestoneBoard([
+			{ ...buildTask("TASK-1", 1), status: "Done" },
+			{ ...buildTask("TASK-2", 2), status: "Done", milestone: MILESTONE.id },
+		]);
+		const toggle = (label: string) => {
+			const header = Array.from(container.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")).find(
+				(button) => button.textContent?.startsWith(label),
+			);
+			if (!header) throw new Error(`Missing toggle: ${label}`);
+			act(() => header.click());
+		};
+		toggle("Completed milestones");
+		toggle(MILESTONE.title);
+		await clickCard(getCard(container, "TASK-1"), { ctrlKey: true });
+		await clickCard(getCard(container, "TASK-2"), { ctrlKey: true });
+		expect(container.textContent).toContain("2 selected");
+		toggle("Completed milestones");
+		expect(container.textContent).toContain("1 selected");
+		expect(selectedCardIds(container)).toEqual(["TASK-1"]);
+	});
+
 	it("hides the insertion indicator during a batch drag", async () => {
 		const container = renderBoard();
 		await clickCard(getCard(container, "TASK-1"), { ctrlKey: true });
@@ -1230,7 +1248,10 @@ describe("Web board status groups", () => {
 			toggleStage(group, "First draft");
 			const card = getCard(container, source.id);
 			await dispatchDragStart(card);
-			await act(async () => { await Bun.sleep(0); });
+			// Queue behind Board's deferred drag reveal. Bun.sleep(0) can resume before that timer.
+			await act(async () => {
+				await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			});
 			expect(headings(getGroup(container, approval.title))).toEqual(["Approval"]);
 			expect(headings(group)).toEqual(["Drafting", "First draft"]);
 

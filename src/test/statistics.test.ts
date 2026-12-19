@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { computeProjectStatistics, computeWorkspaceStatistics, formatDurationHoursOrDays } from "../core/statistics.ts";
 import type { Decision, Document, Milestone, Task } from "../types/index.ts";
+import { formatUtcTimestamp } from "../utils/utc-timestamp.ts";
+import { ApiClient } from "../web/lib/api.ts";
 import { pinTimeZone } from "./pin-timezone.ts";
 
 pinTimeZone("Asia/Taipei");
@@ -224,6 +226,30 @@ describe("computeProjectStatistics baseline counts & health", () => {
 
 		expect(stats.projectHealth.staleTasks.length).toBe(1);
 		expect(stats.projectHealth.staleTasks[0]?.id).toBe("task-1");
+	});
+
+	test("published milestone progress uses archived blockers without adding them to the task count", async () => {
+		const site = new ApiClient(
+			{},
+			{
+				version: "test",
+				config: { projectName: "Storefront", statuses, labels: [], dateFormat: "yyyy-mm-dd" },
+				milestones: [{ id: "m-1", title: "Checkout", description: "", rawContent: "" }],
+				tasks: [
+					createTask({ id: "TASK-1", milestone: "m-1", dependencies: ["TASK-8"] }),
+					createTask({ id: "TASK-2", milestone: "checkout", dependencies: ["TASK-9"] }),
+				],
+				archivedDependencyStatuses: [
+					{ id: "TASK-8", status: "Done" },
+					{ id: "TASK-9", status: "In Progress" },
+				],
+			},
+		);
+
+		const report = await site.fetchStatistics();
+		expect(report.summary?.totalTasks).toBe(2);
+		expect(report.delivery?.milestones[0]).toMatchObject({ total: 2, ready: 1, blocked: 1 });
+		expect(report.bottlenecks?.blockedTasks.items[0]?.abandonedDependencies).toEqual(["TASK-9"]);
 	});
 
 	test("identifies blocked tasks correctly", () => {
@@ -464,7 +490,7 @@ describe("computeProjectStatistics & computeWorkspaceStatistics (Backlog 2.0)", 
 			stalledWipCount: 1,
 			overdueCount: 1,
 			openBugCount: 1,
-			waitingOnHumanCount: 2,
+			waitingOnHumanCount: 3,
 			draftCount: 1,
 		});
 
@@ -479,9 +505,9 @@ describe("computeProjectStatistics & computeWorkspaceStatistics (Backlog 2.0)", 
 			dependentIds: ["BACK-2", "BACK-3"],
 		});
 
-		// Human question cascade: BACK-1 has an open question and transitively holds up 2 downstream tasks; drafts stay separate
+		// Human question cascade: BACK-1 has an open question and transitively holds up 2 downstream tasks
 		expect(snap.waiting).toMatchObject({
-			total: 2,
+			total: 3,
 			openQuestionsCount: 1,
 			downstreamBlockedByQuestionsCount: 2,
 			proposedDecisionsCount: 1,
@@ -522,6 +548,117 @@ describe("computeProjectStatistics & computeWorkspaceStatistics (Backlog 2.0)", 
 		});
 		expect(snap.records.documents.byLabel.specification).toBe(1);
 		expect(snap.records.decisions.byStatus.proposed).toBe(1);
+	});
+
+	test("keeps a finished project and its parent complete outside the selected period", () => {
+		const finished = makeTask({ status: "Done", createdDate: "2026-10-01", updatedDate: "2026-10-15" });
+		const nodes = [
+			{ id: "team", path: "/team", isSuperproject: true, children: ["api"] },
+			{ id: "api", path: "/team/api", parentId: "team", projectInput: { tasks: [finished] } },
+			{ id: "empty", path: "/empty", projectInput: { tasks: [] } },
+		];
+		for (const windowDays of [null, 14]) {
+			const report = computeWorkspaceStatistics({
+				scopeName: "Store",
+				scopePath: "/",
+				referenceDate: refDate,
+				nodes,
+				windowDays,
+			});
+			expect(report.summary.totalTasks).toBe(windowDays === null ? 1 : 0);
+			expect(report.portfolio?.nodes.map((node) => [node.id, node.archetype])).toEqual([
+				["team", "complete"],
+				["api", "complete"],
+				["empty", "empty"],
+			]);
+		}
+	});
+
+	test("counts older ambiguous and blocked active tasks once in live workspace history", () => {
+		const createdDate = "2026-10-01";
+		const projectInput = {
+			ambiguousIds: new Set(["API-1"]),
+			tasks: [
+				makeTask({ id: "API-1", createdDate }),
+				makeTask({ id: "API-2", createdDate, status: "In Progress", dependencies: ["API-1"] }),
+			],
+		};
+		const report = computeWorkspaceStatistics({
+			scopeName: "Store",
+			scopePath: "/",
+			referenceDate: refDate,
+			windowDays: 14,
+			nodes: [{ id: "api", path: "/api", projectInput }],
+		});
+		expect(report.summary.totalTasks).toBe(0);
+		expect(report.summary.readyCount).toBe(0);
+		expect(report.summary.blockedCount).toBe(1);
+		expect(report.summary.inProgressCount).toBe(1);
+		expect(report.trends.weeklySeries.at(-1)?.cumulativeOpen).toBe(2);
+	});
+
+	test("uses combined calendar weeks for workspace pace even in a short reporting window", () => {
+		const project = (id: string, createdDate: string, completions: string[]) => ({
+			id,
+			path: `/workspace/${id}`,
+			projectInput: {
+				tasks: completions.map((updatedDate, index) =>
+					makeTask({ id: `${id}-${index + 1}`, status: "Done", createdDate, updatedDate }),
+				),
+			},
+		});
+		// One task finishes each Monday. The third project starts partway through the eight weeks.
+		const nodes = [
+			project("SHOP", "2026-10-01", ["2026-10-19", "2026-11-02", "2026-11-23"]),
+			project("API", "2026-10-01", ["2026-10-26", "2026-11-09", "2026-11-30"]),
+			project("DATA", "2026-11-10", ["2026-11-16", "2026-12-07"]),
+		];
+
+		for (const windowDays of [null, 14]) {
+			const report = computeWorkspaceStatistics({
+				scopeName: "Store",
+				scopePath: "/workspace",
+				referenceDate: refDate,
+				nodes,
+				windowDays,
+			});
+			expect(report.trends.trailingPace).toEqual({
+				weeksAnalyzed: 8,
+				totalCompleted: 8,
+				avgPerWeek: 1,
+				medianPerWeek: 1,
+				minPerWeek: 1,
+				maxPerWeek: 1,
+			});
+		}
+	});
+
+	test("counts a young project's trailing pace from the calendar week of its first task", () => {
+		// Dates are offsets from Monday 00:00 UTC of the run's current calendar week, so they never age out.
+		const runClock = new Date();
+		const daysSinceMonday = (runClock.getUTCDay() + 6) % 7;
+		const monday = Date.UTC(runClock.getUTCFullYear(), runClock.getUTCMonth(), runClock.getUTCDate() - daysSinceMonday);
+		const at = (days: number, hours = 0) => new Date(monday + (days * 24 + hours) * 60 * 60 * 1000);
+		const trailingPace = (createdAt: Date, completedAt: Date[], viewedAt: Date) =>
+			computeProjectStatistics({
+				tasks: completedAt.map((doneAt, index) =>
+					makeTask({
+						id: `BACK-${index + 1}`,
+						status: "Done",
+						createdDate: formatUtcTimestamp(createdAt),
+						updatedDate: formatUtcTimestamp(doneAt),
+					}),
+				),
+				referenceDate: viewedAt,
+			}).trends.trailingPace;
+
+		// Started on Friday, five tasks done by Sunday, viewed on Monday: last week still counts.
+		const fridayStart = trailingPace(at(-3, 10), [at(-3, 12), at(-2, 9), at(-2, 15), at(-1, 10), at(-1, 18)], at(0, 9));
+		expect(fridayStart).toMatchObject({ weeksAnalyzed: 2, totalCompleted: 5 });
+
+		// Started on Monday, viewed on the following Sunday: no week from before the project counts.
+		const mondayStart = trailingPace(at(0), [at(2, 12)], at(6, 12));
+		expect(mondayStart).toMatchObject({ weeksAnalyzed: 1, totalCompleted: 1 });
 	});
 
 	test("rolls up multi-level recursive workspaces across custom workflows and classifies archetypes", () => {
@@ -606,6 +743,86 @@ describe("computeProjectStatistics & computeWorkspaceStatistics (Backlog 2.0)", 
 		expect(apiNode?.archetype).toBe("healthy");
 		// Shop Web has open tasks (WEB-1 In Progress, WEB-2 Blocked) and 0 ready tasks -> starved
 		expect(webNode?.archetype).toBe("starved");
+	});
+
+	test("lists each project's own open tasks once, the workspace's and a parent's own tasks included", () => {
+		const done = { status: "Done", updatedDate: "2026-12-05" };
+		const nodes = [
+			{
+				id: "commerce",
+				name: "Commerce",
+				path: "/ws/commerce",
+				treePath: "commerce",
+				isSuperproject: true,
+				hasOwnRecords: true,
+				children: ["shop"],
+				projectInput: { tasks: [makeTask({ id: "COM-1" }), makeTask({ id: "COM-2", ...done })] },
+			},
+			{
+				id: "shop",
+				name: "Shop",
+				parentId: "commerce",
+				ancestors: [{ id: "commerce", name: "Commerce" }],
+				path: "/ws/commerce/shop",
+				treePath: "commerce/shop",
+				projectInput: { tasks: [makeTask({ id: "SHOP-1" }), makeTask({ id: "SHOP-2", status: "In Progress" })] },
+			},
+			{
+				id: "api",
+				name: "API",
+				path: "/ws/api",
+				treePath: "api",
+				projectInput: { tasks: [makeTask({ id: "API-1", ...done })] },
+			},
+		];
+		const ownOpen = (snapshot: ReturnType<typeof computeWorkspaceStatistics>) =>
+			snapshot.portfolio?.openTasksByProject ?? [];
+		const sumOpen = (entries: Array<{ openTasks: number }>) => entries.reduce((sum, entry) => sum + entry.openTasks, 0);
+
+		const workspace = computeWorkspaceStatistics({
+			scopeName: "Orbit",
+			scopePath: "/ws",
+			referenceDate: refDate,
+			rootInput: { tasks: [makeTask({ id: "ORB-1" })] },
+			nodes,
+		});
+		// The root is named after the workspace. API has no open task, so it has no entry.
+		expect(ownOpen(workspace).map((entry) => [entry.id, entry.name, entry.openTasks])).toEqual([
+			[".", "Orbit", 1],
+			["commerce", "Commerce", 1],
+			["shop", "Shop", 2],
+		]);
+		expect(sumOpen(ownOpen(workspace))).toBe(workspace.summary.openTasks);
+		// The parent row still covers its subtree, and a project without children reads the same as its row.
+		const rows = workspace.portfolio?.nodes ?? [];
+		expect(rows.find((row) => row.id === "commerce")?.openTasks).toBe(3);
+		const shopRow = rows.find((row) => row.id === "shop");
+		if (!shopRow) throw new Error("The shop row is missing");
+		expect(ownOpen(workspace).find((entry) => entry.id === "shop")).toEqual({
+			id: "shop",
+			name: "Shop",
+			lineage: shopRow.lineage,
+			openTasks: shopRow.openTasks,
+			stages: { ready: shopRow.stages.ready },
+			completedTasks: shopRow.completedTasks,
+			totalTasks: shopRow.totalTasks,
+			completionPercentage: shopRow.completionPercentage,
+			archetype: shopRow.archetype,
+		});
+
+		// Scoped to the parent, its own open task has an entry and the entries add up to the view.
+		const scoped = computeWorkspaceStatistics({
+			scopeId: "commerce",
+			scopeName: "Commerce",
+			scopePath: "/ws/commerce",
+			referenceDate: refDate,
+			nodes,
+		});
+		expect(ownOpen(scoped).map((entry) => [entry.id, entry.openTasks])).toEqual([
+			["commerce", 1],
+			["shop", 2],
+		]);
+		expect(sumOpen(ownOpen(scoped))).toBe(scoped.summary.openTasks);
 	});
 
 	test("scopes overview totals, weekly pace, trend granularity, lead time, and breakdowns across All, 90d, 30d, and 14d while preserving live queue truth", () => {
@@ -747,7 +964,7 @@ describe("computeProjectStatistics & computeWorkspaceStatistics (Backlog 2.0)", 
 			expect(snap.summary.inProgressCount).toBe(1);
 			expect(snap.summary.readyCount).toBe(1);
 			expect(snap.summary.blockedCount).toBe(1);
-			expect(snap.summary.waitingOnHumanCount).toBe(1); // 1 task with question + 0 decisions (drafts tracked separately)
+			expect(snap.summary.waitingOnHumanCount).toBe(3); // One task with a question and two drafts
 			expect(snap.waiting.draftCount).toBe(2);
 			expect(snap.bottlenecks.unblockers.total).toBe(1);
 			expect(snap.bottlenecks.unblockers.items[0]?.id).toBe("BACK-14");
@@ -1000,5 +1217,76 @@ describe("computeProjectStatistics & computeWorkspaceStatistics (Backlog 2.0)", 
 		);
 		// Error node remains visible in portfolio
 		expect(wsAll.portfolio?.nodes.find((n) => n.id === "svc-broken")?.error).toContain("unreadable");
+	});
+
+	test("ranks unblockers that can be worked on ahead of blocked ones, the same way for a project and a workspace", () => {
+		const tasks = [
+			// A chain: T-1 is ready, T-2 waits on T-1, and T-3 and T-4 wait only on T-2.
+			makeTask({ id: "T-1", title: "Ready root" }),
+			makeTask({ id: "T-2", title: "Blocked middle", dependencies: ["T-1"] }),
+			makeTask({ id: "T-3", title: "Chain leaf A", dependencies: ["T-2"] }),
+			makeTask({ id: "T-4", title: "Chain leaf B", dependencies: ["T-2"] }),
+			// Ready unblockers that make nothing ready immediately: T-5 reaches four tasks,
+			// T-9 and T-6 reach two each, and T-9 has more direct dependents.
+			makeTask({ id: "T-5", title: "Shared prerequisite" }),
+			makeTask({ id: "T-6", title: "Narrow unblocker" }),
+			makeTask({ id: "T-7", title: "Needs T-5 and T-9", dependencies: ["T-5", "T-9"] }),
+			makeTask({ id: "T-8", title: "Also needs T-5 and T-9", dependencies: ["T-5", "T-9"] }),
+			makeTask({ id: "T-9", title: "Wide unblocker" }),
+			// T-10 is blocked and makes T-11 ready immediately.
+			makeTask({ id: "T-10", title: "Needs T-5 and T-6", dependencies: ["T-5", "T-6"] }),
+			makeTask({ id: "T-11", title: "Needs T-10", dependencies: ["T-10"] }),
+		];
+		const expectedOrder = ["T-1", "T-5", "T-9", "T-6", "T-2", "T-10"];
+
+		const project = computeProjectStatistics({ tasks, referenceDate: refDate });
+		expect(project.bottlenecks.unblockers.items.map((u) => u.id)).toEqual(expectedOrder);
+		expect(project.bottlenecks.unblockers.items.map((u) => u.state)).toEqual([
+			"ready",
+			"ready",
+			"ready",
+			"ready",
+			"blocked",
+			"blocked",
+		]);
+
+		const workspace = computeWorkspaceStatistics({
+			scopeName: "Ranking",
+			scopePath: "/ws",
+			referenceDate: refDate,
+			nodes: [{ id: "app", name: "App", path: "/ws/app", treePath: "app", projectInput: { tasks } }],
+		});
+		expect(workspace.bottlenecks.unblockers.items.map((u) => u.id)).toEqual(expectedOrder);
+
+		// An open question on T-2 changes its label, not its rank: it still cannot start before T-1 is done.
+		const questionOnMiddle = tasks.map((task) =>
+			task.id === "T-2"
+				? { ...task, questions: [{ index: 1, body: "Which schema?", createdDate: "2026-12-01" }] }
+				: task,
+		);
+		const withQuestion = computeProjectStatistics({ tasks: questionOnMiddle, referenceDate: refDate });
+		expect(withQuestion.bottlenecks.unblockers.items.map((u) => u.id)).toEqual(expectedOrder);
+		expect(withQuestion.bottlenecks.unblockers.items.find((u) => u.id === "T-2")?.state).toBe("waiting-on-answer");
+	});
+
+	test("never reports an unblocker that is in progress or waits on an answer as blocked", () => {
+		const snap = computeProjectStatistics({
+			referenceDate: refDate,
+			tasks: [
+				makeTask({ id: "T-1", title: "Open prerequisite" }),
+				makeTask({ id: "T-2", title: "Started before T-1 finished", status: "In Progress", dependencies: ["T-1"] }),
+				makeTask({ id: "T-3", title: "Needs T-2", dependencies: ["T-2"] }),
+				makeTask({
+					id: "T-4",
+					title: "Question while waiting on T-1",
+					dependencies: ["T-1"],
+					questions: [{ index: 1, body: "Which endpoint?", createdDate: "2026-12-01" }],
+				}),
+				makeTask({ id: "T-5", title: "Needs T-4", dependencies: ["T-4"] }),
+			],
+		});
+
+		const stateById = Object.fromEntries(snap.bottlenecks.unblockers.items.map((u) => [u.id, u.state]));
+		expect(stateById).toEqual({ "T-1": "ready", "T-2": "in-progress", "T-4": "waiting-on-answer" });
 	});
 });

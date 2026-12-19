@@ -98,7 +98,11 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
    other comment, and this one is how the full license text ships inside every build together with the fonts.
    scripts/smoke-compiled-build.ts fails if the text is missing from the built stylesheet. */
 @import "tailwindcss";
+@import "./architecture.css";
+@import "./task-flow.css";
+@import "./treemap.css";
 @import "./workspace-overview.css";
+@import "./motion.css";
 @import '@uiw/react-markdown-preview/markdown.css';
 
 @source not inline("{rounded-full}");
@@ -160,6 +164,10 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     --radius-control: 8px;          /* buttons, inputs and navigation items */
     --radius-chip: 5px;             /* chips and badges */
     --radius-circle: 9999px;        /* round marks; the build leaves out rounded-full */
+
+    --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+    --ease-in-quart: cubic-bezier(0.5, 0, 0.75, 0);
+    --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
 
     --font-sans: "Geist", ui-sans-serif, system-ui, sans-serif;
     --font-mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
@@ -251,17 +259,13 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     opacity: 1;
 }
 
-/* The size of the small controls of a task: the buttons of its head and the fields of its properties, on the task page
-   and in the dialog that creates a task. A control that wraps its content, such as a field of chips, grows taller. */
+/* Shared task header and property controls grow with their content. */
 @utility compact-control {
     min-height: 26px;
     border-radius: 7px;
 }
 
-/* The field of a property in a task's side column: a select, a field of chips, the dependency field or the due date.
-   Its padding sits in a negative margin, so its text lines up with the values beside it, and its frame shows on hover
-   and while it has focus, so on the task page a property reads as its value. In the dialog that creates a task the list
-   of properties carries data-framed-fields, and every frame shows, so each property reads as a field to fill in. */
+/* Inline fields align their values with the surrounding text. Forms and task properties keep the border visible. */
 @utility property-field {
     @apply compact-control;
     margin-left: -0.5rem;
@@ -288,6 +292,19 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     }
 }
 
+/* Each column needs room for the icon, property name and a complete date input. */
+.task-properties {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 15.5rem), 1fr));
+
+    .property-field {
+        @apply ml-0 min-h-8 w-full min-w-0 rounded-control border-line bg-surface px-2.5 text-[13px] font-normal;
+    }
+
+    .property-field :is(input, textarea) {
+        @apply text-[13px] placeholder:font-sans placeholder:text-[13px];
+    }
+}
+
 /* A checkbox drawn the same in both themes: an ink-3 outline on the surface, and once checked an ink box with an
    on-ink check. The browser's own box would be a gray square on the dark surface. A disabled box, on a task that
    cannot be changed, is dimmed: a hairline on surface-2, or ink-3 once checked, with a not-allowed cursor. */
@@ -300,6 +317,9 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     border: 1px solid var(--color-ink-3);
     border-radius: 4px;
     background-color: var(--color-surface);
+    transition:
+        background-color 140ms var(--ease-out-expo),
+        border-color 140ms var(--ease-out-expo);
 
     &::before {
         content: "";
@@ -308,6 +328,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
         background-color: var(--color-on-ink);
         clip-path: polygon(14% 44%, 0 65%, 50% 100%, 100% 16%, 80% 0, 43% 62%);
         transform: scale(0);
+        transition: transform 160ms var(--ease-spring);
     }
 
     &:checked {
@@ -854,7 +875,8 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
     .bl-cm-host .cm-content {
         padding: 12px 0;
-        caret-color: var(--color-ink);
+        /* CodeMirror sets a black caret outside the cascade layers. */
+        caret-color: var(--color-ink) !important;
     }
 
     .bl-cm-host .cm-line {

@@ -46,7 +46,7 @@ const sameFile = (a: BigIntStats, b: BigIntStats) => a.dev === b.dev && a.ino ==
 export async function moveWithoutReplacing(
 	sourcePath: string,
 	targetPath: string,
-	operations: Partial<MoveFileOperations> & { preserveGeneration?: boolean } = {},
+	operations: Partial<MoveFileOperations> & { preserveGeneration?: boolean; forbidCopy?: boolean } = {},
 ): Promise<void> {
 	const files: MoveFileOperations = { link: installFileNoReplace, copyFile, unlink, ...operations };
 	const source = await lstat(sourcePath, { bigint: true });
@@ -67,6 +67,9 @@ export async function moveWithoutReplacing(
 			await files.link(sourcePath, targetPath);
 		} catch (error) {
 			if (!HARD_LINK_UNAVAILABLE.has((error as NodeJS.ErrnoException).code ?? "")) throw error;
+			if (operations.forbidCopy) {
+				throw new Error(`Cannot preserve legacy task identity without a hard link: ${sourcePath}`, { cause: error });
+			}
 			// Keep the handle to the name we claimed so the marked copy never reopens a substituted path.
 			copyTarget = await open(targetPath, "wx", Number(source.mode & 0o777n) | 0o200);
 		}

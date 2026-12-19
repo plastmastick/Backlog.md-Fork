@@ -17,7 +17,7 @@ export async function openConfirmPopup(options: {
 		const { popup, close } = createPopupChrome({
 			screen: options.screen,
 			title: options.title,
-			helpText: ` ${tuiFg("[Enter/y]", theme.accentText)} Yes | ${tuiFg("[Esc/n]", theme.accentText)} No`,
+			helpText: ` ${tuiFg("[Enter/y]", theme.accentText)}Yes | ${tuiFg("[Esc/n]", theme.accentText)}No`,
 			width: 44,
 			height: 10,
 			onDismiss: () => finish(false),
@@ -34,16 +34,23 @@ export async function openConfirmPopup(options: {
 			tags: true,
 		}) as BoxInterface;
 
+		const confirmWord = options.confirmLabel ?? "Yes";
+		const cancelWord = options.cancelLabel ?? "No";
+		const confirmPillText = ` [Y]${confirmWord} `;
+		const buttonRowWidth = confirmPillText.length + 3 + 3 + cancelWord.length;
+
 		const yesBtn = box({
 			parent: popup,
 			bottom: 2,
 			left: "center",
-			width: 19,
+			width: buttonRowWidth,
 			height: 1,
+			wrap: false,
 			align: "center",
 			tags: true,
 			mouse: true,
-			content: `${tuiPill(` ${options.confirmLabel ?? "Yes"} `, true, theme)}   ${tuiFg(`[ ${options.cancelLabel ?? "No"} ]`, theme.muted)}`,
+			autoFocus: false,
+			content: `${tuiPill(confirmPillText, true, theme)}   ${tuiFg("[N]", theme.accentText)}${tuiFg(cancelWord, theme.muted)}`,
 		}) as BoxInterface;
 
 		finish = (value: boolean) => {
@@ -58,7 +65,7 @@ export async function openConfirmPopup(options: {
 
 		yesBtn.on("click", (mouse) => {
 			const relX = mouse.x - (yesBtn.lpos?.xi ?? yesBtn.aleft ?? 0);
-			finish(relX < 9);
+			finish(relX < confirmPillText.length + 1);
 		});
 
 		popup.key(["escape", "n", "N"], () => {
@@ -76,4 +83,9 @@ export async function openConfirmPopup(options: {
 			options.screen.render();
 		});
 	});
+}
+
+/** Asks before an editor closes with unsaved input. Resolves true for Discard, false for Keep editing. */
+export function confirmDiscard(options: { screen: ScreenInterface; title: string; message: string }): Promise<boolean> {
+	return openConfirmPopup({ ...options, confirmLabel: "Discard", cancelLabel: "Keep editing" });
 }

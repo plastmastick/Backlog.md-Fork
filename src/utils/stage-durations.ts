@@ -38,8 +38,8 @@ export function validateStageHistory(value: unknown, currentStatus?: string): Ta
 		if (initial !== undefined && (initial !== true || history.length !== 0)) return undefined;
 		const key = status.toLowerCase();
 		const instant = parseStoredUtcDate(enteredAt);
-		if (!instant || instant.toISOString() !== enteredAt || instant.getTime() < previousTime || key === previousStatus)
-			return undefined;
+		// Distinct commands can have the same status, even within one second.
+		if (!instant || instant.toISOString() !== enteredAt || instant.getTime() < previousTime) return undefined;
 		history.push({ status, enteredAt, ...(initial === true && { initial }) });
 		previousTime = instant.getTime();
 		previousStatus = key;

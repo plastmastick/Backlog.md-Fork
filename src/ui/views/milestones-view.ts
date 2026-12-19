@@ -2,6 +2,7 @@ import { box, list, renderHorizontalSmoothBar } from "neo-neo-bblessed";
 import {
 	buildMilestoneBuckets,
 	collectArchivedMilestoneKeys,
+	listsNoMilestoneBucket,
 	MilestoneHandlers,
 	milestoneKey,
 } from "../../core/milestones.ts";
@@ -13,6 +14,7 @@ import { ActionBar, createInlineActionStrip, type InlineActionPill } from "../co
 import { openConfirmPopup } from "../components/confirm-popup.ts";
 import { openSingleSelectFilterPopup } from "../components/filter-popup.ts";
 import { openTextPromptPopup } from "../components/text-prompt-popup.ts";
+import { formatShellKeyHints } from "../footer-content.ts";
 import { getStatusIcon } from "../status-icon.ts";
 import { getTuiTheme, ROUNDED_BORDER, tuiFg } from "../theme.ts";
 import type { BoxInterface, ElementInterface, ListInterface } from "../tui.ts";
@@ -21,8 +23,7 @@ import { createScopedKeyBinder, type MountedTabController, type ShellTabContext 
 type MilestoneViewFilter = "active" | "completed" | "archived";
 
 type DisplayMilestoneEntry =
-	| { kind: "bucket"; bucket: MilestoneBucket; entity?: Milestone }
-	| { kind: "archived"; entity: Milestone };
+	{ kind: "bucket"; bucket: MilestoneBucket; entity?: Milestone } | { kind: "archived"; entity: Milestone };
 
 export async function mountMilestonesTab(ctx: ShellTabContext): Promise<MountedTabController> {
 	const theme = getTuiTheme();
@@ -117,7 +118,7 @@ export async function mountMilestonesTab(ctx: ShellTabContext): Promise<MountedT
 		},
 	});
 	actionBar.setContent(
-		` ${tuiFg("[Tab]", theme.accentText)} Next Tab | ${tuiFg("[V]", theme.accentText)} Active/Done/Arch | ${tuiFg("[←→]", theme.accentText)} Pane | ${tuiFg("[N]", theme.accentText)} New | ${tuiFg("[E]", theme.accentText)} Edit | ${tuiFg("[M]", theme.accentText)} Reassign Task | ${tuiFg("[K/T]", theme.accentText)} Board/Tasks | ${tuiFg("[A/R/X]", theme.accentText)} Lifecycle | ${tuiFg("[q]", theme.accentText)} Quit`,
+		` ${tuiFg("[Tab]", theme.accentText)}Next Tab | ${tuiFg("[V]", theme.accentText)}Active/Done/Arch | ${tuiFg("[←→]", theme.accentText)}Pane | ${tuiFg("[N]", theme.accentText)}New | ${tuiFg("[E]", theme.accentText)}Edit | ${tuiFg("[M]", theme.accentText)}Reassign Task | ${tuiFg("[K]", theme.accentText)}Board | ${tuiFg("[T]", theme.accentText)}Tasks | ${tuiFg("[A/R/X]", theme.accentText)}Lifecycle | ${formatShellKeyHints(theme)}`,
 	);
 
 	let entries: DisplayMilestoneEntry[] = [];
@@ -164,7 +165,9 @@ export async function mountMilestonesTab(ctx: ShellTabContext): Promise<MountedT
 
 		if (!entry) {
 			currentBucketTasks = [];
-			detailActionStrip.update([{ id: "new", label: "N New Milestone", onPress: () => void handleCreate() }]);
+			detailActionStrip.update([
+				{ id: "new", shortcut: "N", label: "New Milestone", onPress: () => void handleCreate() },
+			]);
 			detailSummaryBox.setContent(tuiFg("No milestones in this view.", theme.muted));
 			milestoneTaskList.setItems([]);
 			ctx.screen.render();
@@ -175,8 +178,8 @@ export async function mountMilestonesTab(ctx: ShellTabContext): Promise<MountedT
 			currentBucketTasks = [];
 			const due = entry.entity.dueDate ? ` · Due ${formatUtcDateForDisplay(entry.entity.dueDate)}` : "";
 			detailActionStrip.update([
-				{ id: "restore", label: "R Restore", tone: "success", onPress: () => void handleRestore() },
-				{ id: "delete", label: "X Delete", tone: "danger", onPress: () => void handleDeleteArchived() },
+				{ id: "restore", shortcut: "R", label: "Restore", tone: "success", onPress: () => void handleRestore() },
+				{ id: "delete", shortcut: "X", label: "Delete", tone: "danger", onPress: () => void handleDeleteArchived() },
 			]);
 			detailSummaryBox.setContent(
 				`{bold}${entry.entity.id} - ${entry.entity.title}{/bold}${tuiFg(` (Archived${due})`, theme.muted)}\n` +
@@ -196,15 +199,25 @@ export async function mountMilestonesTab(ctx: ShellTabContext): Promise<MountedT
 		const due = entity?.dueDate ? ` · Due ${formatUtcDateForDisplay(entity.dueDate)}` : "";
 		const filterTarget = bucket.isNoMilestone ? NO_MILESTONE_FILTER_VALUE : bucket.label;
 		const pills: InlineActionPill[] = [
-			{ id: "new", label: "N New", onPress: () => void handleCreate() },
-			{ id: "board", label: "K Board", onPress: () => ctx.navigate({ tab: "kanban", milestoneFilter: filterTarget }) },
-			{ id: "tasks", label: "T Tasks", onPress: () => ctx.navigate({ tab: "tasks", milestoneFilter: filterTarget }) },
+			{ id: "new", shortcut: "N", label: "New", onPress: () => void handleCreate() },
+			{
+				id: "board",
+				shortcut: "K",
+				label: "Board",
+				onPress: () => ctx.navigate({ tab: "kanban", milestoneFilter: filterTarget }),
+			},
+			{
+				id: "tasks",
+				shortcut: "T",
+				label: "Tasks",
+				onPress: () => ctx.navigate({ tab: "tasks", milestoneFilter: filterTarget }),
+			},
 		];
 		if (!bucket.isNoMilestone) {
-			pills.splice(1, 0, { id: "edit", label: "E Edit", onPress: () => void handleEdit() });
+			pills.splice(1, 0, { id: "edit", shortcut: "E", label: "Edit", onPress: () => void handleEdit() });
 			pills.push(
-				{ id: "archive", label: "A Archive", tone: "waiting", onPress: () => void handleArchive() },
-				{ id: "remove", label: "X Remove", tone: "danger", onPress: () => void handleRemove() },
+				{ id: "archive", shortcut: "A", label: "Archive", tone: "waiting", onPress: () => void handleArchive() },
+				{ id: "remove", shortcut: "X", label: "Remove", tone: "danger", onPress: () => void handleRemove() },
 			);
 		}
 		detailActionStrip.update(pills);
@@ -238,7 +251,7 @@ export async function mountMilestonesTab(ctx: ShellTabContext): Promise<MountedT
 
 	const reload = async () => {
 		const [tasks, fileMilestones, archivedMilestones, config] = await Promise.all([
-			ctx.core.queryTasks({ includeCrossBranch: false }),
+			ctx.core.queryTasks(),
 			ctx.core.filesystem.listMilestones(),
 			ctx.core.filesystem.listArchivedMilestones(),
 			ctx.core.filesystem.loadConfig(),
@@ -259,7 +272,7 @@ export async function mountMilestonesTab(ctx: ShellTabContext): Promise<MountedT
 			const matching =
 				filterMode === "completed"
 					? buckets.filter((b) => !b.isNoMilestone && b.isCompleted)
-					: buckets.filter((b) => b.isNoMilestone || !b.isCompleted);
+					: buckets.filter((b) => (b.isNoMilestone ? listsNoMilestoneBucket(b) : !b.isCompleted));
 			entries = matching.map((bucket) => ({
 				kind: "bucket",
 				bucket,

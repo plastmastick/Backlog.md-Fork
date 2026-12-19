@@ -1,14 +1,17 @@
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Link, useLocation } from "react-router-dom";
+import { useLocation } from "react-router-dom";
 import type { RecordBacklinks } from "../../types";
+import { splitProjectReference } from "../../utils/record-reference";
 import { useBrowserAccess } from "../contexts/BrowserAccessContext";
 import { useI18n } from "../contexts/I18nContext";
-import { createRecordUrlPath } from "../utils/urlHelpers";
+import { recordTaskHref } from "../lib/task-links";
+import { RecordLink } from "./RecordProjects";
 import Modal from "./Modal";
 import { Breadcrumb, PageHeader } from "./PageHeader";
 import TaskLink from "./TaskLink";
 import {
 	Button,
+	ButtonAnchor,
 	ButtonLink,
 	CloseIcon,
 	IconButtonLink,
@@ -42,8 +45,8 @@ interface RecordIndexHeaderProps {
 	/** Tabs that narrow the list, such as active vs archived records. */
 	filter?: ReactNode;
 	search: { label: string; value: string; onChange: (value: string) => void };
-	/** New: a link to the page that creates a record, or a button that opens the dialog that creates one. */
-	create?: { label: string; to: string } | { label: string; onClick: () => void };
+	/** New: a link to the page that creates a record (`href` when it is in another project's pages), or a button that opens the dialog that creates one. */
+	create?: { label: string; to: string } | { label: string; href: string } | { label: string; onClick: () => void };
 }
 
 /** The header of a record index: PageHeader with the index's toolbar, its filter, its search field and New. */
@@ -68,6 +71,10 @@ export function RecordIndexHeader({ title, count, filter, search, create }: Reco
 						<ButtonLink to={create.to} variant="primary" leadingIcon={<PlusIcon />}>
 							{create.label}
 						</ButtonLink>
+					) : "href" in create ? (
+						<ButtonAnchor href={create.href} variant="primary" leadingIcon={<PlusIcon />}>
+							{create.label}
+						</ButtonAnchor>
 					) : (
 						<Button variant="primary" leadingIcon={<PlusIcon />} onClick={create.onClick}>
 							{create.label}
@@ -113,7 +120,10 @@ export function RecordReader({
 	const [headings, setHeadings] = useState<HTMLElement[]>([]);
 
 	useEffect(() => {
-		page.current?.focus({ preventScroll: true });
+		const reader = page.current;
+		if (reader && !reader.contains(reader.ownerDocument.activeElement)) {
+			reader.focus({ preventScroll: true });
+		}
 		if (scrollBody.current) scrollBody.current.scrollTop = 0;
 	}, [id]);
 	useLayoutEffect(() => {
@@ -212,9 +222,20 @@ export function RecordProperties({ children }: { children: ReactNode }) {
 	);
 }
 
+const BACKLINK = "flex min-w-0 items-baseline gap-1.5 rounded text-ink-2 hover:text-ink hover:underline focus-ring";
+
+function BacklinkLabel({ id, title }: { id: string; title: string }) {
+	return (
+		<>
+			<span className="shrink-0 font-mono text-xs text-ink-3">{id}</span>
+			<span className="min-w-0 truncate">{title}</span>
+		</>
+	);
+}
+
 export function RecordBacklinksSection({ referencedBy }: { referencedBy?: RecordBacklinks }) {
 	const { t } = useI18n();
-	const { sections } = useBrowserAccess();
+	const { sections, canWrite, workspaceRecords, projectId } = useBrowserAccess();
 	if (!referencedBy) return null;
 	const { tasks, documents, decisions } = referencedBy;
 	if (tasks.length === 0 && documents.length === 0 && decisions.length === 0) return null;
@@ -226,49 +247,34 @@ export function RecordBacklinksSection({ referencedBy }: { referencedBy?: Record
 		>
 			<h3 className="section-caption">{t("common.referencedBy")}</h3>
 			<ul className="flex flex-col gap-1.5 text-[12.5px]">
-				{tasks.map((task) => (
-					<li key={`task:${task.id}`} className="min-w-0">
-						{sections.tasks ? (
-							<TaskLink
-								task={task}
-								className="flex min-w-0 items-baseline gap-1.5 rounded text-ink-2 hover:text-ink hover:underline focus-ring"
-							>
-								<span className="shrink-0 font-mono text-xs text-ink-3">{task.id}</span>
-								<span className="min-w-0 truncate">{task.title}</span>
-							</TaskLink>
-						) : (
-							<span className="flex min-w-0 items-baseline gap-1.5 text-ink-2">
-								<span className="shrink-0 font-mono text-xs text-ink-3">{task.id}</span>
-								<span className="min-w-0 truncate">{task.title}</span>
-							</span>
-						)}
-					</li>
-				))}
-				{documents.map((doc) => {
-					const to = doc.id
-						? createRecordUrlPath("/documentation", doc)
-						: `/documentation/file?${new URLSearchParams({ path: doc.selector })}`;
+				{tasks.map((task) => {
+					const { project, id } = splitProjectReference(task.id);
+					const owner = project ?? (workspaceRecords ? projectId ?? "." : undefined);
+					const label = <BacklinkLabel id={task.id} title={task.title} />;
 					return (
-						<li key={`doc:${doc.id || doc.selector}`} className="min-w-0">
-							<Link
-								to={to}
-								className="flex min-w-0 items-baseline gap-1.5 rounded text-ink-2 hover:text-ink hover:underline focus-ring"
-							>
-								<span className="shrink-0 font-mono text-xs text-ink-3">{doc.id || doc.selector}</span>
-								<span className="min-w-0 truncate">{doc.title}</span>
-							</Link>
+						<li key={task.id} className="min-w-0">
+							{owner && canWrite ? (
+								<a href={recordTaskHref({ id, title: task.title }, owner, projectId)} className={BACKLINK}>
+									{label}
+								</a>
+							) : sections.tasks && !project ? (
+								<TaskLink task={task} className={BACKLINK}>{label}</TaskLink>
+							) : <span className="flex items-baseline gap-1.5">{label}</span>}
 						</li>
 					);
 				})}
+				{documents.map((doc) => (
+					<li key={`doc:${doc.id || doc.selector}`} className="min-w-0">
+						<RecordLink base="/documentation" record={doc} className={BACKLINK}>
+							<BacklinkLabel id={doc.id || doc.selector} title={doc.title} />
+						</RecordLink>
+					</li>
+				))}
 				{decisions.map((decision) => (
-					<li key={`decision:${decision.id}`} className="min-w-0">
-						<Link
-							to={createRecordUrlPath("/decisions", decision)}
-							className="flex min-w-0 items-baseline gap-1.5 rounded text-ink-2 hover:text-ink hover:underline focus-ring"
-						>
-							<span className="shrink-0 font-mono text-xs text-ink-3">{decision.id}</span>
-							<span className="min-w-0 truncate">{decision.title}</span>
-						</Link>
+					<li key={decision.id} className="min-w-0">
+						<RecordLink base="/decisions" record={decision} className={BACKLINK}>
+							<BacklinkLabel id={decision.id} title={decision.title} />
+						</RecordLink>
 					</li>
 				))}
 			</ul>
@@ -278,10 +284,12 @@ export function RecordBacklinksSection({ referencedBy }: { referencedBy?: Record
 
 /** The title of a document or decision being edited: a field in the title's place, in the title's type (record-title). */
 export function RecordTitleField({
+	autoFocus,
 	value,
 	placeholder,
 	onChange,
 }: {
+	autoFocus: boolean;
 	value: string;
 	placeholder: string;
 	onChange: (value: string) => void;
@@ -292,6 +300,7 @@ export function RecordTitleField({
 			<span className="section-caption">{t("common.title")}</span>
 			<input
 				type="text"
+				autoFocus={autoFocus}
 				required
 				className="w-full rounded-control border border-line bg-surface px-2.5 py-1.5 text-ink placeholder:text-ink-3 focus-ring record-title"
 				placeholder={placeholder}
@@ -342,7 +351,7 @@ export function DemoteToProjectModal({
 					<Button variant="secondary" disabled={busy} onClick={onClose}>
 						{t("common.cancel")}
 					</Button>
-					<Button variant="primary" disabled={busy || !selected} onClick={() => onConfirm(selected)}>
+					<Button variant="primary" loading={busy} disabled={!selected} onClick={() => onConfirm(selected)}>
 						{t("common.continue")}
 					</Button>
 				</>

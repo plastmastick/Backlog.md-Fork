@@ -1,10 +1,11 @@
 import { isDeepStrictEqual } from "node:util";
+import { storedHistory } from "../core/workflow-history.ts";
 import type { AcceptanceCriterion, Decision, Document, Task } from "../types/index.ts";
 import { normalizeAssignee } from "../utils/assignee.ts";
 import { formatSourceQuestion } from "../utils/decision-source-question.ts";
 import { TASK_ROLE_FIELDS } from "../utils/task-roles.ts";
-import { stringifyFrontmatter, updateDecisionFrontmatter } from "./frontmatter.ts";
-import { parseDecision } from "./parser.ts";
+import { patchFrontmatter, stringifyFrontmatter } from "./frontmatter.ts";
+import { parseDecision, parseMarkdown, parseTask } from "./parser.ts";
 import {
 	AcceptanceCriteriaManager,
 	CommentsManager,
@@ -57,18 +58,14 @@ function commentItemsEqual(left: Task["comments"], right: Task["comments"]): boo
 export function serializeTask(
 	task: Task,
 	originalContent = "",
-	{
-		clearStatusHistory = false,
-		previousTask,
-	}: {
-		clearStatusHistory?: boolean;
-		previousTask?: Task;
-	} = {},
+	{ previousTask }: { previousTask?: Task } = {},
 ): string {
 	normalizeAssignee(task);
-	const statusHistory = clearStatusHistory
-		? undefined
-		: task.statusHistory?.map(({ status, enteredAt, initial }) => ({ status, entered_at: enteredAt, initial }));
+	const workflow_history = storedHistory(
+		task,
+		previousTask ?? (originalContent ? parseTask(originalContent) : undefined),
+		originalContent ? parseMarkdown(originalContent, ["workflow_history"]).frontmatter.workflow_history : undefined,
+	);
 	// Omitted optional fields are still owned: clearing one must not recover its original entry.
 	const frontmatter = {
 		id: task.id,
@@ -79,8 +76,6 @@ export function serializeTask(
 		...(task.projectKey !== undefined && { project_key: task.projectKey }),
 		...(task.jiraTitle !== undefined && { jira_title: task.jiraTitle ?? undefined }),
 		status: task.status,
-		// Without a replacement or explicit clear, preserve the original YAML, even if it is invalid.
-		...(clearStatusHistory || statusHistory ? { status_history: statusHistory } : {}),
 		...(task.activityHistory?.length ? { activity_history: task.activityHistory } : {}),
 		assignee: task.assignee,
 		...Object.fromEntries(
@@ -89,6 +84,7 @@ export function serializeTask(
 		reporter: task.reporter || undefined,
 		created_date: task.createdDate,
 		updated_date: task.updatedDate || undefined,
+		field_updated_at: task.fieldUpdatedAt,
 		due_date: task.dueDate || undefined,
 		labels: task.labels,
 		milestone: task.milestone || undefined,
@@ -103,6 +99,7 @@ export function serializeTask(
 		type: task.type || undefined,
 		ordinal: task.ordinal,
 		onStatusChange: task.onStatusChange || undefined,
+		workflow_history,
 	};
 
 	if (previousTask) {
@@ -216,7 +213,7 @@ export function serializeDecision(decision: Decision, originalContent = ""): str
 	for (const [key, field] of Object.entries(metadataFields)) {
 		if (decision[field] !== previous[field]) metadataUpdates[key] = decision[field];
 	}
-	const updatedHeader = updateDecisionFrontmatter(header, metadataUpdates);
+	const updatedHeader = patchFrontmatter(header, metadataUpdates);
 	return updatedHeader + body;
 }
 

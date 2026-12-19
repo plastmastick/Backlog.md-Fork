@@ -1,7 +1,8 @@
 import { isAbsolute, join, relative } from "node:path";
 import type { RankedTaskGroup, StatisticsSection, StatisticsSnapshot } from "../core/statistics.ts";
-import type { TaskDetail, TaskListItem } from "../core/task-detail.ts";
+import type { SearchListItem, TaskDetail, TaskListItem } from "../core/task-detail.ts";
 import type {
+	ChecklistItemNumbers,
 	Decision,
 	DecisionDetail,
 	DecisionSearchResult,
@@ -9,9 +10,10 @@ import type {
 	DocumentDetail,
 	DocumentSearchResult,
 	LinkedDecisionSummary,
+	LinkedDocumentSummary,
 	Task,
 	TaskDecisionNotice,
-	TaskSearchResult,
+	WorkflowHistoryEntry,
 } from "../types/index.ts";
 import type { DependencyGraph } from "../utils/dependency-graph.ts";
 import { documentSelector } from "../utils/document-id.ts";
@@ -19,6 +21,12 @@ import type { ListPage } from "../utils/list-window.ts";
 import type { TaskReadiness } from "../utils/readiness.ts";
 import { needsFeedback } from "../utils/task-questions.ts";
 import { sortByTaskId } from "../utils/task-sorting.ts";
+
+/**
+ * The `schemaVersion` every `--json` output prints. Removing, renaming or retyping a documented field, or
+ * changing what it means, needs a new version; CLI-INSTRUCTIONS.md lists what changed since version 1.
+ */
+export const JSON_SCHEMA_VERSION = 2;
 
 /** The compact fields of a task-shaped list entry. Draft list entries use them as is; task entries add `isReady`. */
 type CompactTaskJson = {
@@ -67,6 +75,16 @@ type TaskEntryJson = {
 	author: string | null;
 };
 
+type ChecklistItemNumbersJson = { ac: number[]; dod: number[] };
+
+type WorkflowHistoryEntryJson = {
+	at: string;
+	from: string | null;
+	status: string | null;
+	checked: ChecklistItemNumbersJson;
+	unchecked: ChecklistItemNumbersJson;
+};
+
 /** The normalized dependency context: an explicit root, every reached node, and directed edges. */
 type DependencyGraphJson = {
 	root: string;
@@ -86,6 +104,7 @@ type TaskDetailsJson = TaskSummaryJson & {
 	readiness: TaskReadiness;
 	documentation: string[];
 	decisions: string[];
+	resolvedDocuments?: LinkedDocumentSummary[];
 	resolvedDecisions: LinkedDecisionSummary[];
 	decisionNotices: TaskDecisionNotice[];
 	subtasks: Array<{ id: string; title: string }>;
@@ -96,6 +115,7 @@ type TaskDetailsJson = TaskSummaryJson & {
 	comments: Array<TaskEntryJson & { index: number }>;
 	questions: Array<TaskEntryJson & { index: number; answer: TaskEntryJson | null; decisionId?: string }>;
 	finalSummary: string | null;
+	workflowHistory: WorkflowHistoryEntryJson[];
 	statusHistory?: Task["statusHistory"];
 	activityHistory?: Task["activityHistory"];
 };
@@ -136,6 +156,13 @@ type SearchResultJson =
 	| { type: "document"; data: DocumentSummaryJson }
 	| { type: "decision"; data: DecisionSummaryJson };
 
+type DocumentSearchResultJson = { score: number | null; document: DocumentSummaryJson };
+
+type DecisionSearchResultJson = { score: number | null; decision: DecisionSummaryJson };
+
+/** Names the workspace project an entry belongs to. Only lists printed across a workspace carry it. */
+type WorkspaceProjectJson = { project: string; treePath: string; projectName: string };
+
 function nullable(value: string | undefined): string | null {
 	return value ?? null;
 }
@@ -158,7 +185,7 @@ function normalizePublicDate(value: string | undefined): string | null {
 	return Number.isNaN(parsed.getTime()) ? value : parsed.toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
-function toCompactTaskJson(task: Task): CompactTaskJson {
+export function toCompactTaskJson(task: Task): CompactTaskJson {
 	const acceptanceCriteria = task.acceptanceCriteriaItems ?? [];
 	return {
 		id: task.id,
@@ -185,7 +212,7 @@ function toCompactTaskJson(task: Task): CompactTaskJson {
 	};
 }
 
-function toTaskSummaryJson(task: TaskListItem): TaskSummaryJson {
+export function toTaskSummaryJson(task: TaskListItem): TaskSummaryJson {
 	return { ...toCompactTaskJson(task), isReady: task.isReady, needsFeedback: needsFeedback(task) };
 }
 
@@ -210,14 +237,29 @@ function toTaskEntryJson(entry: { body: string; createdDate: string; author?: st
 	return { body: entry.body, createdAt: normalizePublicDate(entry.createdDate), author: nullable(entry.author) };
 }
 
+function toItemNumbersJson(numbers: ChecklistItemNumbers | undefined): ChecklistItemNumbersJson {
+	return { ac: numbers?.ac ?? [], dod: numbers?.dod ?? [] };
+}
+
+function toWorkflowHistoryEntryJson(entry: WorkflowHistoryEntry): WorkflowHistoryEntryJson {
+	return {
+		at: entry.at,
+		from: nullable(entry.from),
+		status: nullable(entry.status),
+		checked: toItemNumbersJson(entry.checked),
+		unchecked: toItemNumbersJson(entry.unchecked),
+	};
+}
+
 function toTaskDetailsJson(task: TaskDetail, projectRoot: string): TaskDetailsJson {
 	return {
-		...toTaskSummaryJson({ ...task, isReady: task.readiness.isReady }),
+		...toTaskSummaryJson({ ...task, isReady: task.readiness.isReady, isBlocked: task.readiness.isBlocked }),
 		path: toProjectRelativePath(projectRoot, task.filePath),
 		description: nullableDescription(task.description),
 		dependencyGraph: toDependencyGraphJson(task.dependencyGraph),
 		readiness: task.readiness,
 		documentation: task.documentation ?? [],
+		...(task.resolvedDocuments?.length && { resolvedDocuments: task.resolvedDocuments }),
 		decisions: task.decisions ?? [],
 		resolvedDecisions: task.resolvedDecisions ?? [],
 		decisionNotices: task.decisionNotices ?? [],
@@ -237,6 +279,7 @@ function toTaskDetailsJson(task: TaskDetail, projectRoot: string): TaskDetailsJs
 			...(task.questionDecisionLinks?.[question.index] && { decisionId: task.questionDecisionLinks[question.index] }),
 		})),
 		finalSummary: nullable(task.finalSummary),
+		workflowHistory: (task.workflowHistory ?? []).map(toWorkflowHistoryEntryJson),
 		...(task.statusHistory?.length && { statusHistory: task.statusHistory }),
 		...(task.activityHistory?.length && { activityHistory: task.activityHistory }),
 	};
@@ -272,27 +315,78 @@ export function toDecisionSummaryJson(decision: Decision): DecisionSummaryJson {
 	};
 }
 
+export function toDocumentSearchResultJson(
+	result: DocumentSearchResult,
+	projectRoot: string,
+	docsDir: string,
+): DocumentSearchResultJson {
+	return { score: result.score, document: toDocumentSummaryJson(result.document, projectRoot, docsDir) };
+}
+
+export function toDecisionSearchResultJson(result: DecisionSearchResult): DecisionSearchResultJson {
+	return { score: result.score, decision: toDecisionSummaryJson(result.decision) };
+}
+
+export function toSearchResultJson(result: SearchListItem, projectRoot: string, docsDir: string): SearchResultJson {
+	if (result.type === "task") return { type: "task", data: toTaskSummaryJson(result.task) };
+	if (result.type === "document") {
+		return { type: "document", data: toDocumentSummaryJson(result.document, projectRoot, docsDir) };
+	}
+	return { type: "decision", data: toDecisionSummaryJson(result.decision) };
+}
+
+/** A project's list entry with its workspace project in front, for a list printed across a workspace. */
+export function toWorkspaceEntryJson<ProjectEntry extends object>(
+	scope: { subproject: string; treePath: string; projectName: string },
+	entry: ProjectEntry,
+): WorkspaceProjectJson & ProjectEntry {
+	return { project: scope.subproject, treePath: scope.treePath, projectName: scope.projectName, ...entry };
+}
+
+/*
+ * List and search envelopes, one per command. A command prints the same envelope in a project and
+ * across a workspace; only its entries differ. Each signature names the entry a project prints. A
+ * command run across a workspace passes that same entry with `project`, `treePath` and
+ * `projectName` in front, built by `toWorkspaceEntryJson`. The compiler does not check this rule;
+ * src/test/workspace-list.test.ts does. `page` is the window the entries were taken from.
+ */
+
 /** A list cut by `--skip` or `--max-count` reports how many items matched and where the next window starts. */
-function cutListJson(page: ListPage<unknown> | undefined): { total?: number; nextSkip?: number | null } {
-	return page?.cut ? { total: page.total, nextSkip: page.nextSkip } : {};
+function cutListJson(page: ListPage<unknown>): { total?: number; nextSkip?: number | null } {
+	return page.cut ? { total: page.total, nextSkip: page.nextSkip } : {};
 }
 
-export function taskListJson(tasks: TaskListItem[], page?: ListPage<unknown>) {
-	return { schemaVersion: 1, kind: "task-list" as const, tasks: tasks.map(toTaskSummaryJson), ...cutListJson(page) };
+export function taskListJson(tasks: TaskSummaryJson[], page: ListPage<unknown>) {
+	return { schemaVersion: JSON_SCHEMA_VERSION, kind: "task-list" as const, tasks, ...cutListJson(page) };
 }
 
-export function draftListJson(drafts: Task[], page?: ListPage<unknown>) {
-	return {
-		schemaVersion: 1,
-		kind: "draft-list" as const,
-		drafts: drafts.map(toCompactTaskJson),
-		...cutListJson(page),
-	};
+export function draftListJson(drafts: CompactTaskJson[], page: ListPage<unknown>) {
+	return { schemaVersion: JSON_SCHEMA_VERSION, kind: "draft-list" as const, drafts, ...cutListJson(page) };
+}
+
+export function searchJson(results: SearchResultJson[], page: ListPage<unknown>) {
+	return { schemaVersion: JSON_SCHEMA_VERSION, kind: "search" as const, results, ...cutListJson(page) };
+}
+
+export function documentListJson(documents: DocumentSummaryJson[], page: ListPage<unknown>) {
+	return { schemaVersion: JSON_SCHEMA_VERSION, kind: "document-list" as const, documents, ...cutListJson(page) };
+}
+
+export function documentSearchJson(results: DocumentSearchResultJson[], page: ListPage<unknown>) {
+	return { schemaVersion: JSON_SCHEMA_VERSION, kind: "document-search" as const, results, ...cutListJson(page) };
+}
+
+export function decisionListJson(decisions: DecisionSummaryJson[], page: ListPage<unknown>) {
+	return { schemaVersion: JSON_SCHEMA_VERSION, kind: "decision-list" as const, decisions, ...cutListJson(page) };
+}
+
+export function decisionSearchJson(results: DecisionSearchResultJson[], page: ListPage<unknown>) {
+	return { schemaVersion: JSON_SCHEMA_VERSION, kind: "decision-search" as const, results, ...cutListJson(page) };
 }
 
 export function taskViewJson(task: TaskDetail, projectRoot: string) {
 	return {
-		schemaVersion: 1,
+		schemaVersion: JSON_SCHEMA_VERSION,
 		kind: "task-view" as const,
 		task: toTaskDetailsJson(task, projectRoot),
 	};
@@ -309,7 +403,7 @@ export function decisionViewJson(input: Decision | DecisionDetail) {
 			}
 		: {};
 	return {
-		schemaVersion: 1,
+		schemaVersion: JSON_SCHEMA_VERSION,
 		kind: "decision-view" as const,
 		decision: {
 			...toDecisionSummaryJson(decision),
@@ -322,44 +416,9 @@ export function decisionViewJson(input: Decision | DecisionDetail) {
 	};
 }
 
-export function decisionListJson(decisions: Decision[], page?: ListPage<unknown>) {
-	return {
-		schemaVersion: 1,
-		kind: "decision-list" as const,
-		decisions: decisions.map(toDecisionSummaryJson),
-		...cutListJson(page),
-	};
-}
-
-export function decisionSearchJson(results: DecisionSearchResult[], page?: ListPage<unknown>) {
-	return {
-		schemaVersion: 1,
-		kind: "decision-search" as const,
-		results: results.map((result) => ({
-			score: result.score,
-			decision: toDecisionSummaryJson(result.decision),
-		})),
-		...cutListJson(page),
-	};
-}
-
-export function documentListJson(
-	documents: Document[],
-	projectRoot: string,
-	docsDir: string,
-	page?: ListPage<unknown>,
-) {
-	return {
-		schemaVersion: 1,
-		kind: "document-list" as const,
-		documents: documents.map((doc) => toDocumentSummaryJson(doc, projectRoot, docsDir)),
-		...cutListJson(page),
-	};
-}
-
 export function documentViewJson(detail: DocumentDetail, projectRoot: string, docsDir: string) {
 	return {
-		schemaVersion: 1,
+		schemaVersion: JSON_SCHEMA_VERSION,
 		kind: "document-view" as const,
 		document: {
 			...toDocumentSummaryJson(detail.document, projectRoot, docsDir),
@@ -369,58 +428,6 @@ export function documentViewJson(detail: DocumentDetail, projectRoot: string, do
 			referencedBy: detail.referencedBy,
 		},
 	};
-}
-
-export function documentSearchJson(
-	results: DocumentSearchResult[],
-	projectRoot: string,
-	docsDir: string,
-	page?: ListPage<unknown>,
-) {
-	return {
-		schemaVersion: 1,
-		kind: "document-search" as const,
-		results: results.map((result) => ({
-			score: result.score,
-			document: toDocumentSummaryJson(result.document, projectRoot, docsDir),
-		})),
-		...cutListJson(page),
-	};
-}
-
-/**
- * A search result set whose task records already carry readiness.
- *
- * The verdict travels on the record inside each result rather than being looked up by ID: two files
- * can claim one ID with different dependencies, and each claimant has to keep its own answer.
- */
-export type SearchResultInput =
-	| DocumentSearchResult
-	| DecisionSearchResult
-	| (Omit<TaskSearchResult, "task"> & {
-			task: TaskListItem;
-	  });
-
-/** The search envelope for results the CLI already narrowed to printable ones, without tasks from other branches. */
-export function searchJson(
-	results: SearchResultInput[],
-	projectRoot: string,
-	docsDir: string,
-	page?: ListPage<unknown>,
-) {
-	const publicResults: SearchResultJson[] = [];
-	for (const result of results) {
-		if (result.type === "task") {
-			publicResults.push({ type: "task", data: toTaskSummaryJson(result.task) });
-			continue;
-		}
-		if (result.type === "document") {
-			publicResults.push({ type: "document", data: toDocumentSummaryJson(result.document, projectRoot, docsDir) });
-			continue;
-		}
-		publicResults.push({ type: "decision", data: toDecisionSummaryJson(result.decision) });
-	}
-	return { schemaVersion: 1, kind: "search" as const, results: publicResults, ...cutListJson(page) };
 }
 
 export interface StatisticsJsonOptions {
@@ -486,13 +493,14 @@ export function statisticsJson(snapshot: StatisticsSnapshot, options?: Statistic
 		? hasSlice
 			? {
 					...snapshot.portfolio,
+					// openTasksByProject stays whole: its entries must keep adding up to the open count of the summary.
 					nodes: sliceStatisticsArray(snapshot.portfolio.nodes, skip, maxCount),
 				}
 			: snapshot.portfolio
 		: undefined;
 
 	return {
-		schemaVersion: 1,
+		schemaVersion: JSON_SCHEMA_VERSION,
 		kind: "statistics" as const,
 		scope: snapshot.scope,
 		...(includeSection("summary") ? { summary: snapshot.summary } : {}),

@@ -1,6 +1,7 @@
 import type React from "react";
+import { DEFAULT_FILES } from "../../constants/index.ts";
 import { useI18n } from "../contexts/I18nContext";
-import { choiceCardClass, INPUT_FIELD } from "./ui/controls";
+import { Collapsible, choiceCardClass, INPUT_FIELD } from "./ui";
 
 export type BacklogDirectoryChoice = "backlog" | ".backlog" | "custom";
 export type ConfigLocationChoice = "folder" | "root";
@@ -26,7 +27,6 @@ interface InitializationAdvancedSettingsProps {
 	onBacklogDirectoryChange: (dir: string) => void;
 	configLocation: ConfigLocationChoice;
 	onConfigLocationChange: (location: ConfigLocationChoice) => void;
-	rootConfigPath: string | null;
 	advancedConfig: AdvancedInitConfig;
 	onAdvancedConfigChange: React.Dispatch<React.SetStateAction<AdvancedInitConfig>>;
 }
@@ -83,7 +83,7 @@ function RadioChoiceCard<Value extends string>({
 				onChange={() => onSelect(value)}
 				className="accent-ink focus-ring mt-0.5 shrink-0"
 			/>
-			<span className="min-w-0">
+			<span className="min-w-0 wrap-anywhere">
 				<span className="block font-mono text-xs font-medium text-ink">{label}</span>
 				<span className="block text-[11.5px] text-ink-3">{description}</span>
 			</span>
@@ -98,7 +98,6 @@ function FolderLocationSection({
 	onBacklogDirectoryChange,
 	configLocation,
 	onConfigLocationChange,
-	rootConfigFile,
 }: {
 	backlogDirectorySource: BacklogDirectoryChoice;
 	onBacklogDirectorySourceChange: (choice: BacklogDirectoryChoice) => void;
@@ -106,17 +105,16 @@ function FolderLocationSection({
 	onBacklogDirectoryChange: (dir: string) => void;
 	configLocation: ConfigLocationChoice;
 	onConfigLocationChange: (location: ConfigLocationChoice) => void;
-	rootConfigFile: string;
 }) {
 	const { t } = useI18n();
 	const folderChoices = [
 		{ id: "backlog" as const, label: "backlog/", description: t("init.storeInBacklog") },
 		{ id: ".backlog" as const, label: ".backlog/", description: t("init.storeInDotBacklog") },
-		{ id: "custom" as const, label: t("init.customPath"), description: t("init.useRootPointer", { file: rootConfigFile }) },
+		{ id: "custom" as const, label: t("init.customPath"), description: t("init.useRootPointer", { file: DEFAULT_FILES.ROOT_CONFIG }) },
 	];
 	const configChoices = [
-		{ id: "folder" as const, label: `${backlogDirectory}/config.yml`, description: t("init.storeConfigInFolder") },
-		{ id: "root" as const, label: "backlog.config.yml", description: t("init.storeConfigInRoot") },
+		{ id: "folder" as const, label: `${backlogDirectory}/${DEFAULT_FILES.CONFIG}`, description: t("init.storeConfigInFolder") },
+		{ id: "root" as const, label: DEFAULT_FILES.ROOT_CONFIG, description: t("init.storeConfigInRoot") },
 	];
 
 	return (
@@ -149,7 +147,7 @@ function FolderLocationSection({
 						placeholder={t("init.relativeDirPlaceholder")}
 						className={`${INPUT_FIELD} font-mono text-xs`}
 					/>
-					<p className="text-[11.5px] text-ink-3">{t("init.relativeDirHint", { file: rootConfigFile })}</p>
+					<p className="text-[11.5px] text-ink-3">{t("init.relativeDirHint", { file: DEFAULT_FILES.ROOT_CONFIG })}</p>
 				</div>
 			) : (
 				<div className="space-y-1.5 pt-2">
@@ -215,10 +213,10 @@ function WorkflowAndIdSections({
 								<input
 									id="activeBranchDays"
 									type="number"
-									min={1}
+									min={0}
 									max={365}
 									value={advancedConfig.activeBranchDays}
-									onChange={(e) => update({ activeBranchDays: Number.parseInt(e.target.value, 10) || 30 })}
+									onChange={(e) => update({ activeBranchDays: Number.parseInt(e.target.value, 10) || 0 })}
 									className={`${INPUT_FIELD} w-20 font-mono text-xs`}
 								/>
 							</div>
@@ -246,20 +244,6 @@ function WorkflowAndIdSections({
 			<div className="grid grid-cols-1 gap-4 border-t border-line-soft pt-3.5 sm:grid-cols-2">
 				<div className="space-y-2.5">
 					<h3 className="section-caption">{t("init.idFormatting")}</h3>
-					<div className="space-y-1">
-						<label htmlFor="initTaskPrefix" className="block text-xs font-medium text-ink-2">
-							{t("init.taskPrefix")}
-						</label>
-						<input
-							id="initTaskPrefix"
-							type="text"
-							value={advancedConfig.taskPrefix}
-							onChange={(e) => update({ taskPrefix: e.target.value.replace(/[^a-zA-Z]/g, "") })}
-							placeholder="task"
-							className={`${INPUT_FIELD} w-28 font-mono text-xs`}
-						/>
-						<p className="text-[11.5px] text-ink-3">{t("init.taskPrefixDesc")}</p>
-					</div>
 					<CheckboxOption
 						checked={advancedConfig.zeroPaddedIds !== null}
 						onChange={(enabled) => update({ zeroPaddedIds: enabled ? 3 : null })}
@@ -320,16 +304,14 @@ export default function InitializationAdvancedSettings({
 	onBacklogDirectoryChange,
 	configLocation,
 	onConfigLocationChange,
-	rootConfigPath,
 	advancedConfig,
 	onAdvancedConfigChange,
 }: InitializationAdvancedSettingsProps) {
 	const { t } = useI18n();
-	const rootConfigFile = rootConfigPath ?? "backlog.config.yml";
 	const configSummary =
 		configLocation === "root" || backlogDirectorySource === "custom"
-			? rootConfigFile
-			: `${backlogDirectory}/config.yml`;
+			? DEFAULT_FILES.ROOT_CONFIG
+			: `${backlogDirectory}/${DEFAULT_FILES.CONFIG}`;
 
 	return (
 		<div className="rounded-control border border-line bg-surface-2/45">
@@ -359,7 +341,7 @@ export default function InitializationAdvancedSettings({
 				</span>
 			</button>
 
-			{isOpen && (
+			<Collapsible open={isOpen}>
 				<div className="space-y-5 border-t border-line-soft px-3.5 py-3.5">
 					<FolderLocationSection
 						backlogDirectorySource={backlogDirectorySource}
@@ -368,14 +350,13 @@ export default function InitializationAdvancedSettings({
 						onBacklogDirectoryChange={onBacklogDirectoryChange}
 						configLocation={configLocation}
 						onConfigLocationChange={onConfigLocationChange}
-						rootConfigFile={rootConfigFile}
 					/>
 					<WorkflowAndIdSections
 						advancedConfig={advancedConfig}
 						onAdvancedConfigChange={onAdvancedConfigChange}
 					/>
 				</div>
-			)}
+			</Collapsible>
 		</div>
 	);
 }

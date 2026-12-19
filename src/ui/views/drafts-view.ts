@@ -1,13 +1,17 @@
-import { box, list, markdownview } from "neo-neo-bblessed";
+import blessed, { box, list, markdownview } from "neo-neo-bblessed";
+import type { TaskEditResult } from "../../core/backlog.ts";
+import { TaskCompletionConflict } from "../../core/task-completion.ts";
 import type { Task } from "../../types/index.ts";
 import { copyToClipboard } from "../../utils/clipboard.ts";
+import { formatVacatedIdCleanupMessage } from "../../utils/task-links.ts";
 import { sortTasks } from "../../utils/task-sorting.ts";
 import { ActionBar, createInlineActionStrip } from "../components/action-bar.ts";
 import { openConfirmPopup } from "../components/confirm-popup.ts";
 import { chooseBoardProject, openTaskComposer } from "../components/task-composer.ts";
 import { openTextPromptPopup } from "../components/text-prompt-popup.ts";
+import { formatShellKeyHints } from "../footer-content.ts";
 import { formatPriorityMarker } from "../priority-marker.ts";
-import { formatEditTaskOutcomeNotice } from "../task-lifecycle.ts";
+import { formatDeletionNotice, formatEditTaskOutcomeNotice } from "../task-lifecycle.ts";
 import { getTuiTheme, ROUNDED_BORDER, tuiFg } from "../theme.ts";
 import { addScrollKeys, type BoxInterface, type ListInterface, type MarkdownViewInterface } from "../tui.ts";
 import { createScopedKeyBinder, type MountedTabController, type ShellTabContext } from "./view-types.ts";
@@ -119,7 +123,7 @@ export async function mountDraftsTab(
 		},
 	});
 	actionBar.setContent(
-		` ${tuiFg("[Tab]", theme.accentText)} Next Tab | ${tuiFg("[V]", theme.accentText)} Active/Arch | ${tuiFg("[/]", theme.accentText)} Search | ${tuiFg("[N]", theme.accentText)} New Draft | ${tuiFg("[P]", theme.accentText)} Promote | ${tuiFg("[E]", theme.accentText)} Edit | ${tuiFg("[A/R/X]", theme.accentText)} Lifecycle | ${tuiFg("[Y]", theme.accentText)} Yank | ${tuiFg("[q]", theme.accentText)} Quit`,
+		` ${tuiFg("[Tab]", theme.accentText)}Next Tab | ${tuiFg("[V]", theme.accentText)}Active/Arch | ${tuiFg("[/]", theme.accentText)}Search | ${tuiFg("[N]", theme.accentText)}New Draft | ${tuiFg("[P]", theme.accentText)}Promote | ${tuiFg("[E]", theme.accentText)}Edit | ${tuiFg("[A/R/X]", theme.accentText)}Lifecycle | ${tuiFg("[Y]", theme.accentText)}Yank | ${formatShellKeyHints(theme)}`,
 	);
 
 	let visibleDrafts: Task[] = [];
@@ -151,7 +155,8 @@ export async function mountDraftsTab(
 			},
 			{
 				id: "search",
-				label: searchQuery ? `/ ${searchQuery}` : "/ Search",
+				shortcut: "/",
+				label: searchQuery || "Search",
 				tone: searchQuery ? "waiting" : "accent",
 				onPress: () => void handleSearch(),
 			},
@@ -159,11 +164,11 @@ export async function mountDraftsTab(
 
 		const current = selectedDraft();
 		if (!current) {
-			actionStrip.update([{ id: "new", label: "N New Draft", onPress: () => void handleCreateDraft() }]);
+			actionStrip.update([{ id: "new", shortcut: "N", label: "New Draft", onPress: () => void handleCreateDraft() }]);
 			reader.setMarkdown(
 				showArchived
 					? "*No archived drafts found.*"
-					: "*No active drafts. Press **N** or click **[N New Draft]** to capture an idea.*",
+					: "*No active drafts. Press **[N]** or click **[N]New Draft** to capture an idea.*",
 			);
 			ctx.screen.render();
 			return;
@@ -171,17 +176,17 @@ export async function mountDraftsTab(
 
 		if (showArchived) {
 			actionStrip.update([
-				{ id: "restore", label: "R Restore", tone: "success", onPress: () => void handleRestore() },
-				{ id: "delete", label: "X Delete", tone: "danger", onPress: () => void handleDelete() },
-				{ id: "yank", label: "Y Yank", onPress: () => void handleYank() },
+				{ id: "restore", shortcut: "R", label: "Restore", tone: "success", onPress: () => void handleRestore() },
+				{ id: "delete", shortcut: "X", label: "Delete", tone: "danger", onPress: () => void handleDelete() },
+				{ id: "yank", shortcut: "Y", label: "Yank", onPress: () => void handleYank() },
 			]);
 		} else {
 			actionStrip.update([
-				{ id: "promote", label: "P Promote to Task", active: true, onPress: () => void handlePromote() },
-				{ id: "new", label: "N New", onPress: () => void handleCreateDraft() },
-				{ id: "edit", label: "E Edit", onPress: () => void handleEdit() },
-				{ id: "archive", label: "A Archive", tone: "waiting", onPress: () => void handleArchive() },
-				{ id: "yank", label: "Y Yank", onPress: () => void handleYank() },
+				{ id: "promote", shortcut: "P", label: "Promote to Task", active: true, onPress: () => void handlePromote() },
+				{ id: "new", shortcut: "N", label: "New", onPress: () => void handleCreateDraft() },
+				{ id: "edit", shortcut: "E", label: "Edit", onPress: () => void handleEdit() },
+				{ id: "archive", shortcut: "A", label: "Archive", tone: "waiting", onPress: () => void handleArchive() },
+				{ id: "yank", shortcut: "Y", label: "Yank", onPress: () => void handleYank() },
 			]);
 		}
 		reader.setMarkdown(formatDraftMarkdown(current, showArchived));
@@ -286,11 +291,27 @@ export async function mountDraftsTab(
 					projectKey = selected;
 				}
 			}
-			const ok = await ctx.core.promoteDraft(current.id, undefined, projectKey);
-			if (ok) {
+			let promoted: TaskEditResult | null;
+			try {
+				promoted = await ctx.core.promoteDraft(current.id, undefined, projectKey);
+			} catch (error) {
+				if (!(error instanceof TaskCompletionConflict)) throw error;
+				if (
+					!(await openConfirmPopup({
+						screen: ctx.screen,
+						title: "Confirm completion",
+						message: blessed.helpers.escape(error.prompt),
+					}))
+				)
+					return;
+				promoted = await ctx.core.promoteDraft(current.id, undefined, { force: true, projectKey });
+			}
+			if (promoted) {
 				ctx.onDataChanged?.();
 				await reload();
-				actionBar.showNotice(` ${tuiFg(`Promoted ${current.id} to active task.`, theme.success)}`);
+				const summary = `Promoted ${current.id} to ${promoted.task.id}.`;
+				const notice = formatVacatedIdCleanupMessage(current.id, promoted);
+				actionBar.showNotice(` ${tuiFg(notice ? `${summary}\n${notice}` : summary, theme.success)}`);
 			}
 		});
 
@@ -339,10 +360,14 @@ export async function mountDraftsTab(
 				message: `Permanently delete "${current.id}"?`,
 			});
 			if (!ok) return;
-			await ctx.core.deleteDraft(current.id);
+			const deletion = await ctx.core.deleteDraft(current.id);
 			ctx.onDataChanged?.();
 			await reload();
-			actionBar.showNotice(` ${tuiFg(`Deleted ${current.id}.`, theme.success)}`);
+			if (!deletion.success) {
+				actionBar.showNotice(` ${tuiFg(`Draft ${current.id} not found.`, theme.danger)}`);
+				return;
+			}
+			actionBar.showNotice(` ${tuiFg(formatDeletionNotice(deletion.id, deletion), theme.success)}`);
 		});
 
 	const handleYank = async () => {

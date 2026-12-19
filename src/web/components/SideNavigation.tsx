@@ -1,4 +1,4 @@
-import { useHideDraftActions, useStandaloneLiveBoard, useWorkspace } from '../contexts/WorkspaceContext';
+import { useCrmVisibility, useHideDraftActions, useStandaloneLiveBoard, useWorkspace } from '../contexts/WorkspaceContext';
 import WorkspaceNavigation from './WorkspaceNavigation';
 import { useState, useEffect, useCallback, memo, type ComponentType, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
@@ -9,6 +9,7 @@ import { useBrowserAccess } from '../contexts/BrowserAccessContext';
 import { useI18n } from '../contexts/I18nContext';
 import ErrorBoundary from './ErrorBoundary';
 import BrandMark from './BrandMark';
+import { MilestoneIcon } from './ui/icons';
 import SearchDialog, { SearchIcon } from './SearchDialog';
 import LanguageSwitcher from './LanguageSwitcher';
 import ThemeToggle from './ThemeToggle';
@@ -81,13 +82,7 @@ const Icons = {
 			<path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 7h8m0 0v8m0-8l-8 8-4-4-6 6" />
 		</svg>
 	),
-	Milestone: () => (
-		<svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-			<circle cx="12" cy="12" r="9" strokeWidth={2} />
-			<circle cx="12" cy="12" r="5" strokeWidth={2} />
-			<circle cx="12" cy="12" r="1" strokeWidth={2} />
-		</svg>
-	),
+	Milestone: MilestoneIcon,
 	Release: () => (
 		<svg aria-hidden="true" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth={1.5} viewBox="0 0 16 16">
 			<path strokeLinejoin="round" d="M2 5h12v8.5H2zM1.5 2.5h13V5h-13zM6 8h4" />
@@ -140,12 +135,12 @@ const SideNavigation = memo(function SideNavigation({
 }: SideNavigationProps) {
 	const workspace = useWorkspace();
 	const standaloneLiveBoard = useStandaloneLiveBoard();
+	const visibility = useCrmVisibility();
 	const hideDraftActions = useHideDraftActions();
 	const inWorkspace = workspace !== null;
 	const selectedProject = workspace?.projects.find(project => project.id === workspace.selectedId);
-	const { canWrite, sections } = useBrowserAccess();
+	const { canWrite, sections, canSearch } = useBrowserAccess();
 	const { t } = useI18n();
-	const canSearch = sections.tasks || sections.docs || sections.decisions;
 	const [desktopCollapsed, setDesktopCollapsed] = useState(() => {
 		const saved = localStorage.getItem('sideNavCollapsed');
 		return saved ? JSON.parse(saved) : false;
@@ -182,8 +177,17 @@ const SideNavigation = memo(function SideNavigation({
 			openSearch();
 		};
 
+		const handleMapShortcut = (event: MessageEvent) => {
+			if (event.origin !== window.location.origin || event.data?.gromaOpenSearch !== true) return;
+			const map = document.querySelector<HTMLIFrameElement>('iframe[data-groma-map]');
+			if (event.source && event.source === map?.contentWindow) openSearch();
+		};
 		document.addEventListener('keydown', handleKeyDown);
-		return () => document.removeEventListener('keydown', handleKeyDown);
+		window.addEventListener('message', handleMapShortcut);
+		return () => {
+			document.removeEventListener('keydown', handleKeyDown);
+			window.removeEventListener('message', handleMapShortcut);
+		};
 	}, [canSearch, openSearch]);
 
 	const toggleCollapse = useCallback(() => setDesktopCollapsed(!isCollapsed), [isCollapsed]);
@@ -210,13 +214,13 @@ const SideNavigation = memo(function SideNavigation({
 	const pageLinks: Array<{ path: string; label: string; Icon: ComponentType; visible: boolean; end?: boolean; count?: ReactNode }> = [
 		{ path: APP_PAGES.overview.path, label: t(APP_PAGES.overview.labelKey), Icon: Icons.Overview, visible: canWrite && sections.tasks, end: true, count: overviewCount },
 		{ path: tasksPath, label: t(APP_PAGES.tasks.labelKey), Icon: Icons.Tasks, visible: sections.tasks, count: countBadge(taskCount, t('nav.nounTask')) },
-		{ path: '/tracker', label: t('tracker.title'), Icon: Icons.Tasks, visible: standaloneLiveBoard },
-		{ path: '/users', label: t('boardMetadata.users'), Icon: Icons.Tasks, visible: standaloneLiveBoard },
-		{ path: APP_PAGES.architecture.path, label: t(APP_PAGES.architecture.labelKey), Icon: Icons.Architecture, visible: showArchitecture },
+		{ path: '/tracker', label: t('tracker.title'), Icon: Icons.Tasks, visible: standaloneLiveBoard && visibility?.webShowTracker !== false },
+		{ path: '/users', label: t('boardMetadata.users'), Icon: Icons.Tasks, visible: standaloneLiveBoard && visibility?.webShowUsers !== false },
 		...(isCollapsed && !inWorkspace ? [draftLink, milestoneLink] : [milestoneLink, draftLink]),
-		{ path: APP_PAGES.releases.path, label: t(APP_PAGES.releases.labelKey), Icon: Icons.Release, visible: standaloneLiveBoard },
+		{ path: APP_PAGES.releases.path, label: t(APP_PAGES.releases.labelKey), Icon: Icons.Release, visible: standaloneLiveBoard && visibility?.webShowReleases !== false },
 		{ path: APP_PAGES.documents.path, label: t(APP_PAGES.documents.labelKey), Icon: Icons.DocumentPage, visible: sections.docs, count: countBadge(docs.length, t('nav.nounDocument')) },
 		{ path: APP_PAGES.decisions.path, label: t(APP_PAGES.decisions.labelKey), Icon: Icons.Decision, visible: sections.decisions, count: countBadge(decisions.length, t('nav.nounDecision')) },
+		{ path: APP_PAGES.architecture.path, label: t(APP_PAGES.architecture.labelKey), Icon: Icons.Architecture, visible: showArchitecture },
 		{ path: APP_PAGES.statistics.path, label: t(APP_PAGES.statistics.labelKey), Icon: Icons.Statistics, visible: sections.tasks },
 		{ path: APP_PAGES.settings.path, label: t(APP_PAGES.settings.labelKey), Icon: Icons.DocumentSettings, visible: inWorkspace },
 	].filter(({ visible }) => visible);
@@ -236,16 +240,18 @@ const SideNavigation = memo(function SideNavigation({
 				<Icon />
 				{!isCollapsed && (
 					<>
-						<span className="ml-3 text-sm lg:ml-[9px] lg:text-[13px]">{label}</span>
-						{count && <span className="ml-auto text-xs text-ink-3">{count}</span>}
+						<span className="ml-3 truncate whitespace-nowrap text-sm lg:ml-[9px] lg:text-[13px]">{label}</span>
+						{count && <span className="ml-auto shrink-0 text-xs text-ink-3">{count}</span>}
 					</>
 				)}
 			</NavLink>
 		</li>
 	));
 
-	const desktopSidebarSize = isCollapsed ? 'w-16' : 'w-56 shrink-0';
-	const sidebarSize = onCloseDrawer ? 'h-full w-full' : `min-h-full transition-all duration-300 ${desktopSidebarSize}`;
+	const desktopSidebarSize = isCollapsed ? 'w-16 shrink-0' : 'w-56 shrink-0';
+	const sidebarSize = onCloseDrawer
+		? 'h-full w-full'
+		: `min-h-full overflow-x-hidden transition-[width] duration-200 ease-[var(--ease-out-expo)] motion-reduce:transition-none ${desktopSidebarSize}`;
 
 	return (
 		<ErrorBoundary>
@@ -387,9 +393,11 @@ const SideNavigation = memo(function SideNavigation({
 			<Tooltip id="sidebar-tooltip" place="right" className="z-20" />
 			{/* The dialog goes into the body: on a narrow screen the sidebar sits inside the drawer's dialog element, which
 			    hides everything in it once it closes. */}
-			{searchOpen &&
+			{canSearch &&
+				typeof document !== 'undefined' &&
 				createPortal(
 					<SearchDialog
+						isOpen={searchOpen}
 						query={searchQuery}
 						onQueryChange={setSearchQuery}
 						statuses={statuses}

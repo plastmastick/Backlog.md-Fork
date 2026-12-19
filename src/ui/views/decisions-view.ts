@@ -1,12 +1,17 @@
 import blessed, { box, list, markdownview } from "neo-neo-bblessed";
 import { buildDecisionLineage, resolveDecisionCapabilities } from "../../core/record-lifecycle.ts";
+import { getAdditionalDecisionMarkdown } from "../../markdown/structured-sections.ts";
 import type { Decision } from "../../types/index.ts";
 import { copyToClipboard } from "../../utils/clipboard.ts";
+import { decisionNotFoundMessage } from "../../utils/decision-id.ts";
 import { getDecisionStatusValues } from "../../utils/decision-status.ts";
+import { formatUtcDateForDisplay } from "../../utils/utc-date-display.ts";
 import { ActionBar, createInlineActionStrip, type InlineActionPill } from "../components/action-bar.ts";
 import { openConfirmPopup } from "../components/confirm-popup.ts";
 import { openSingleSelectFilterPopup } from "../components/filter-popup.ts";
 import { openTextPromptPopup } from "../components/text-prompt-popup.ts";
+import { formatShellKeyHints } from "../footer-content.ts";
+import { formatDeletionNotice } from "../task-lifecycle.ts";
 import { type BacklogTuiTheme, getTuiTheme, ROUNDED_BORDER, tuiFg } from "../theme.ts";
 import { addScrollKeys, type BoxInterface, type ListInterface, type MarkdownViewInterface } from "../tui.ts";
 import { createScopedKeyBinder, type MountedTabController, type ShellTabContext } from "./view-types.ts";
@@ -46,9 +51,13 @@ function appendSection(lines: string[], heading: string, body?: string): void {
 	lines.push(`## ${heading}`, "", trimmed, "");
 }
 
-function formatDecisionMarkdown(decision: Decision, allDecisions: readonly Decision[]): string {
+function formatDecisionMarkdown(decision: Decision, allDecisions: readonly Decision[], dateFormat?: string): string {
 	const lineage = buildDecisionLineage(decision, allDecisions);
-	const meta = [`**${decision.id}**`, `Status: **${decision.status}**`, `Date: ${decision.date}`];
+	const meta = [
+		`**${decision.id}**`,
+		`Status: **${decision.status}**`,
+		`Date: ${formatUtcDateForDisplay(decision.date, { dateFormat })}`,
+	];
 	if (decision.sourceQuestion) {
 		meta.push(`Source Question: ${decision.sourceQuestion.taskId} #${decision.sourceQuestion.index}`);
 	}
@@ -68,10 +77,8 @@ function formatDecisionMarkdown(decision: Decision, allDecisions: readonly Decis
 	appendSection(sections, "Consequences", decision.consequences);
 	appendSection(sections, "Alternatives", decision.alternatives);
 
-	const body =
-		sections.length > 0
-			? sections.join("\n").trim()
-			: decision.rawContent?.trim() || "*No decision details recorded yet.*";
+	sections.push(getAdditionalDecisionMarkdown(decision.rawContent));
+	const body = sections.join("\n").trim() || "*No decision details recorded yet.*";
 
 	return `# ${decision.title}\n\n${meta.join(" · ")}\n\n---\n\n${body}`;
 }
@@ -160,22 +167,23 @@ export async function mountDecisionsTab(
 		},
 	});
 	const footerParts = [
-		`${tuiFg("[Tab]", theme.accentText)} Next Tab`,
-		`${tuiFg("[V]", theme.accentText)} Active/Arch`,
-		`${tuiFg("[S]", theme.accentText)} Status`,
-		`${tuiFg("[/]", theme.accentText)} Search`,
-		`${tuiFg("[N]", theme.accentText)} New`,
-		`${tuiFg("[E]", theme.accentText)} Edit`,
-		`${tuiFg("[C/D]", theme.accentText)} Accept/Reject`,
-		`${tuiFg("[A/R/X]", theme.accentText)} Lifecycle`,
-		`${tuiFg("[Y]", theme.accentText)} Yank`,
-		`${tuiFg("[q]", theme.accentText)} Quit`,
+		`${tuiFg("[Tab]", theme.accentText)}Next Tab`,
+		`${tuiFg("[V]", theme.accentText)}Active/Arch`,
+		`${tuiFg("[S]", theme.accentText)}Status`,
+		`${tuiFg("[/]", theme.accentText)}Search`,
+		`${tuiFg("[N]", theme.accentText)}New`,
+		`${tuiFg("[E]", theme.accentText)}Edit`,
+		`${tuiFg("[C/D]", theme.accentText)}Accept/Reject`,
+		`${tuiFg("[A/R/X]", theme.accentText)}Lifecycle`,
+		`${tuiFg("[Y]", theme.accentText)}Yank`,
+		formatShellKeyHints(theme),
 	];
 	actionBar.setContent(` ${footerParts.join(" | ")}`);
 
 	let allDecisions: Decision[] = [];
 	let visibleDecisions: Decision[] = [];
 	let configuredStatuses: string[] = ["proposed", "accepted", "rejected", "superseded"];
+	let dateFormat: string | undefined;
 
 	const currentDecision = (): Decision | undefined => visibleDecisions[decisionList.selected ?? 0];
 
@@ -201,13 +209,15 @@ export async function mountDecisionsTab(
 			},
 			{
 				id: "status",
-				label: statusFilter ? `S ${statusFilter}` : "S Status",
+				shortcut: "S",
+				label: statusFilter || "Status",
 				tone: statusFilter ? "waiting" : "accent",
 				onPress: () => void handleStatusFilter(),
 			},
 			{
 				id: "search",
-				label: searchQuery ? `/ ${searchQuery}` : "/ Search",
+				shortcut: "/",
+				label: searchQuery || "Search",
 				tone: searchQuery ? "waiting" : "accent",
 				onPress: () => void handleSearch(),
 			},
@@ -215,50 +225,66 @@ export async function mountDecisionsTab(
 
 		const selected = currentDecision();
 		if (!selected) {
-			actionStrip.update([{ id: "new", label: "N New Decision", onPress: () => void handleCreate() }]);
+			actionStrip.update([{ id: "new", shortcut: "N", label: "New Decision", onPress: () => void handleCreate() }]);
 			reader.setMarkdown(
-				"*No decisions match the current filter. Press **N** or click **[N New Decision]** to create one.*",
+				"*No decisions match the current filter. Press **[N]** or click **[N]New Decision** to create one.*",
 			);
 			ctx.screen.render();
 			return;
 		}
 
 		const caps = resolveDecisionCapabilities(selected, configuredStatuses);
-		const pills: InlineActionPill[] = [{ id: "new", label: "N New", onPress: () => void handleCreate() }];
+		const pills: InlineActionPill[] = [{ id: "new", shortcut: "N", label: "New", onPress: () => void handleCreate() }];
 		if (caps.canEdit) {
-			pills.push({ id: "edit", label: "E Edit", active: true, onPress: () => void handleEdit() });
+			pills.push({ id: "edit", shortcut: "E", label: "Edit", active: true, onPress: () => void handleEdit() });
 		}
 		if (caps.canAccept) {
-			pills.push({ id: "accept", label: "C Accept", tone: "success", onPress: () => void handleAccept() });
+			pills.push({ id: "accept", shortcut: "C", label: "Accept", tone: "success", onPress: () => void handleAccept() });
 		}
 		if (caps.canReject) {
-			pills.push({ id: "reject", label: "D Reject", tone: "danger", onPress: () => void handleReject() });
+			pills.push({ id: "reject", shortcut: "D", label: "Reject", tone: "danger", onPress: () => void handleReject() });
 		}
 		if (caps.canArchive) {
-			pills.push({ id: "archive", label: "A Archive", tone: "waiting", onPress: () => void handleArchive() });
+			pills.push({
+				id: "archive",
+				shortcut: "A",
+				label: "Archive",
+				tone: "waiting",
+				onPress: () => void handleArchive(),
+			});
 		}
 		if (caps.canRestore) {
-			pills.push({ id: "restore", label: "R Restore", tone: "success", onPress: () => void handleRestore() });
+			pills.push({
+				id: "restore",
+				shortcut: "R",
+				label: "Restore",
+				tone: "success",
+				onPress: () => void handleRestore(),
+			});
 		}
 		if (caps.canDelete) {
-			pills.push({ id: "delete", label: "X Delete", tone: "danger", onPress: () => void handleDelete() });
+			pills.push({ id: "delete", shortcut: "X", label: "Delete", tone: "danger", onPress: () => void handleDelete() });
 		}
-		pills.push({ id: "yank", label: "Y Yank", onPress: () => void handleYank() });
+		pills.push({ id: "yank", shortcut: "Y", label: "Yank", onPress: () => void handleYank() });
 		actionStrip.update(pills);
 
-		reader.setMarkdown(formatDecisionMarkdown(selected, allDecisions));
+		reader.setMarkdown(formatDecisionMarkdown(selected, allDecisions, dateFormat));
 		reader.setScrollPerc?.(0);
 		ctx.screen.render();
 	};
 
+	let generation = 0;
 	const reload = async () => {
+		const version = ++generation;
 		const [activeList, archivedList, config] = await Promise.all([
 			ctx.core.listDecisions(),
 			ctx.core.listArchivedDecisions(),
 			ctx.core.filesystem.loadConfig(),
 		]);
+		if (version !== generation) return;
 		allDecisions = [...activeList, ...archivedList];
 		configuredStatuses = getDecisionStatusValues(config ?? undefined);
+		dateFormat = config?.dateFormat;
 
 		const source = showArchived ? archivedList : activeList;
 		const needle = searchQuery.trim().toLowerCase();
@@ -357,7 +383,7 @@ export async function mountDecisionsTab(
 	const handleEdit = () =>
 		runModal(async () => {
 			const selected = currentDecision();
-			if (!selected || selected.archived) return;
+			if (!selected || selected.recordSource || selected.archived) return;
 			const filePath = ctx.core.filesystem.contentRecordFilePath("decision", selected);
 			const ok = await ctx.core.openEditor(filePath, ctx.screen);
 			preferredId = selected.id;
@@ -373,7 +399,7 @@ export async function mountDecisionsTab(
 	const handleAccept = () =>
 		runModal(async () => {
 			const selected = currentDecision();
-			if (!selected || selected.archived) return;
+			if (!selected || selected.recordSource || selected.archived) return;
 			const caps = resolveDecisionCapabilities(selected, configuredStatuses);
 			if (!caps.canAccept) return;
 			const updated = await ctx.core.acceptDecision(selected.id);
@@ -386,7 +412,7 @@ export async function mountDecisionsTab(
 	const handleReject = () =>
 		runModal(async () => {
 			const selected = currentDecision();
-			if (!selected || selected.archived) return;
+			if (!selected || selected.recordSource || selected.archived) return;
 			const caps = resolveDecisionCapabilities(selected, configuredStatuses);
 			if (!caps.canReject) return;
 			const ok = await openConfirmPopup({
@@ -405,7 +431,7 @@ export async function mountDecisionsTab(
 	const handleArchive = () =>
 		runModal(async () => {
 			const selected = currentDecision();
-			if (!selected || selected.archived) return;
+			if (!selected || selected.recordSource || selected.archived) return;
 			const ok = await openConfirmPopup({
 				screen: ctx.screen,
 				title: "Archive Decision",
@@ -421,7 +447,7 @@ export async function mountDecisionsTab(
 	const handleRestore = () =>
 		runModal(async () => {
 			const selected = currentDecision();
-			if (!selected?.archived) return;
+			if (!selected?.archived || selected.recordSource) return;
 			await ctx.core.restoreContentRecord("decision", selected.id);
 			ctx.onDataChanged?.();
 			await reload();
@@ -431,17 +457,21 @@ export async function mountDecisionsTab(
 	const handleDelete = () =>
 		runModal(async () => {
 			const selected = currentDecision();
-			if (!selected?.archived) return;
+			if (!selected?.archived || selected.recordSource) return;
 			const ok = await openConfirmPopup({
 				screen: ctx.screen,
 				title: "Delete Archived Decision",
 				message: `Permanently delete "${selected.id}"?`,
 			});
 			if (!ok) return;
-			await ctx.core.deleteContentRecord("decision", selected.id);
+			const deletion = await ctx.core.deleteContentRecord("decision", selected.id);
 			ctx.onDataChanged?.();
 			await reload();
-			actionBar.showNotice(` ${tuiFg(`Deleted ${selected.id}.`, theme.success)}`);
+			if (!deletion) {
+				actionBar.showNotice(` ${tuiFg(decisionNotFoundMessage(selected.id), theme.danger)}`);
+				return;
+			}
+			actionBar.showNotice(` ${tuiFg(formatDeletionNotice(deletion.id, deletion), theme.success)}`);
 		});
 
 	const handleYank = async () => {
@@ -475,6 +505,15 @@ export async function mountDecisionsTab(
 	keys.bind(["x", "X"], () => void handleDelete());
 	keys.bind(["y", "Y"], () => void handleYank());
 
+	const store = await ctx.core.getContentStore();
+	const unsubscribe = store.subscribe(
+		(event) => {
+			if (event.type === "documents") return;
+			preferredId ??= currentDecision()?.id;
+			void reload().catch((error) => actionBar.showNotice(error instanceof Error ? error.message : String(error)));
+		},
+		{ emitCurrent: false },
+	);
 	await reload();
 	decisionList.focus();
 
@@ -483,6 +522,8 @@ export async function mountDecisionsTab(
 		focus: () => decisionList.focus(),
 		onResize: () => actionBar.refresh(),
 		destroy: () => {
+			unsubscribe();
+			generation++;
 			keys.unbindAll();
 			actionBar.destroy();
 			filterStrip.destroy();

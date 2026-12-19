@@ -3,6 +3,7 @@ import { ASSET_MIME_TYPES } from "../core/assets.ts";
 import {
 	CONTENT_RECORD_WORDS,
 	type Core,
+	DecisionNotFoundError,
 	DocumentNotFoundError,
 	type EditorFile,
 	RecordRefusedError,
@@ -132,6 +133,14 @@ export class BrowserRecords {
 				return Response.json({ error: CONTENT_RECORD_WORDS[kind].notFound(id) }, { status: 404 });
 			}
 			this.onMutate?.();
+			// Only a delete changes other records. It reports them as task and draft delete do.
+			if ("cleanedRecordIds" in result) {
+				return Response.json({
+					success: true,
+					cleanedRecordIds: result.cleanedRecordIds,
+					notCleaned: result.notCleaned,
+				});
+			}
 			return Response.json({ success: true });
 		} catch (error) {
 			if (isAmbiguousIdError(error) || isTaskLockError(error)) {
@@ -282,9 +291,9 @@ export class BrowserRecords {
 			if (!body || typeof body !== "object" || Array.isArray(body)) {
 				return Response.json({ error: "Invalid request payload" }, { status: 400 });
 			}
-			const hasChanges = ["content", "title", "path", "labels", "addLabels", "removeLabels"].some(
-				(key) => body[key] !== undefined,
-			);
+			const hasChanges =
+				body.clearContent === true ||
+				["content", "title", "path", "labels", "addLabels", "removeLabels"].some((key) => body[key] !== undefined);
 			if (!hasChanges) {
 				return Response.json({ error: "Provide at least one document field to update." }, { status: 400 });
 			}
@@ -292,6 +301,7 @@ export class BrowserRecords {
 				id: docId,
 				selectorKind,
 				content: body.content,
+				clearContent: body.clearContent,
 				title: body.title,
 				path: body.path,
 				labels: body.labels,
@@ -439,7 +449,8 @@ export class BrowserRecords {
 			const message = notFound ? "Decision not found" : error.message;
 			return Response.json({ error: message }, { status });
 		}
-		if (error instanceof Error && error.message.includes("not found")) {
+		// Match the class, not the words: Git's own messages can say "not found", for example when a fetch fails.
+		if (error instanceof DecisionNotFoundError) {
 			return Response.json({ error: "Decision not found" }, { status: 404 });
 		}
 		console.error(`${fallbackMessage}:`, error);

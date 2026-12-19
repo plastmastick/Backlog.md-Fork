@@ -1,14 +1,12 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { Link } from "react-router-dom";
 import type { ResolvedTaskQuestion } from "../../core/task-lifecycle";
 import type { Decision, LinkedDecisionSummary, TaskQuestion } from "../../types";
 import { formatSourceQuestion, sameSourceQuestion } from "../../utils/decision-source-question";
 import { useBrowserAccess } from "../contexts/BrowserAccessContext";
 import { useI18n } from "../contexts/I18nContext";
-import { useOverviewTaskProject } from "../contexts/WorkspaceContext";
-import { projectPageBase } from "../lib/workspace";
-import { createRecordUrlPath } from "../utils/urlHelpers";
-import { INPUT_FIELD, PRIMARY_BUTTON, SECONDARY_BUTTON } from "./ui/controls";
+import { splitProjectReference } from "../../utils/record-reference";
+import { RecordLink } from "./RecordProjects";
+import { Button, INPUT_FIELD } from "./ui";
 
 const TEXTAREA_FIELD =
 	"w-full rounded-control border border-line bg-surface px-2.5 py-2 text-[13px] text-ink placeholder:text-ink-3 transition-colors duration-200 focus-ring";
@@ -27,9 +25,8 @@ function QuestionDecisionLink({
 	created?: Decision;
 	resolved?: ResolvedTaskQuestion;
 }) {
-	const { apiClient, canWrite } = useBrowserAccess();
+	const { apiClient, canWrite, projectId } = useBrowserAccess();
 	const { t } = useI18n();
-	const project = useOverviewTaskProject();
 	const link = useRef<HTMLAnchorElement>(null);
 	useEffect(() => {
 		if (created) link.current?.focus();
@@ -60,7 +57,7 @@ function QuestionDecisionLink({
 		};
 	}, [apiClient, id, preResolved]);
 
-	const source = { taskId, index };
+	const source = { taskId, index, projectId: splitProjectReference(id).project ? projectId : undefined };
 	let validTarget: { id: string; title: string } | null | undefined;
 	if (created) {
 		validTarget = sameSourceQuestion(created.sourceQuestion, source) ? created : null;
@@ -77,17 +74,17 @@ function QuestionDecisionLink({
 			<span className="text-xs text-ink-3">{t("taskDetails.projectDecisionUnavailable")}</span>
 		) : null;
 	}
-	const path = createRecordUrlPath("/decisions", validTarget);
 	const query = new URLSearchParams({ fromQuestion: formatSourceQuestion(source) });
 	return (
-		<Link
+		<RecordLink
 			ref={link}
-			to={`${project ? projectPageBase(project) : ""}${path}?${query}`}
-			reloadDocument={Boolean(project)}
+			base="/decisions"
+			record={validTarget}
+			suffix={`?${query}`}
 			className="rounded font-medium text-accent-text underline-offset-2 hover:underline focus-ring"
 		>
 			{validTarget.id} · {validTarget.title}
-		</Link>
+		</RecordLink>
 	);
 }
 
@@ -137,22 +134,29 @@ export function QuestionDecision({
 	if (!canWrite || (resolved && !resolved.canPromote)) return null;
 	if (!edit)
 		return (
-			<button
+			<Button
 				ref={promoteButton}
-				type="button"
-				className={`${SECONDARY_BUTTON} text-accent-text`}
+				variant="secondary"
+				className="text-accent-text"
 				onClick={() => {
 					setEdit({ title: (question.body.split("\n", 1)[0] ?? "").trim(), decision: question.answer?.body ?? "" });
 					setError("");
 				}}
 			>
 				{t("taskDetails.promoteToDecision")}
-			</button>
+			</Button>
 		);
 
 	return (
 		<form
 			aria-label={t("taskDetails.promoteToDecision")}
+			className="ui-panel-swap"
+			onKeyDown={(event) => {
+				if (event.key !== "Escape") return;
+				event.preventDefault();
+				event.stopPropagation();
+				if (!saving) setEdit(null);
+			}}
 			onSubmit={async (event) => {
 				event.preventDefault();
 				if (saving || !edit.title.trim() || !edit.decision.trim()) return;
@@ -198,16 +202,17 @@ export function QuestionDecision({
 					</p>
 				)}
 				<div className="flex flex-wrap gap-2">
-					<button
+					<Button
 						type="submit"
+						variant="primary"
+						loading={saving}
 						disabled={!edit.title.trim() || !edit.decision.trim()}
-						className={PRIMARY_BUTTON}
 					>
 						{t("taskDetails.createProjectDecision")}
-					</button>
-					<button type="button" className={SECONDARY_BUTTON} onClick={() => setEdit(null)}>
+					</Button>
+					<Button variant="secondary" disabled={saving} onClick={() => setEdit(null)}>
 						{t("common.cancel")}
-					</button>
+					</Button>
 				</div>
 			</fieldset>
 		</form>

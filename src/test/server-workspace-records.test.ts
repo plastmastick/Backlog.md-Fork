@@ -7,6 +7,7 @@ import { Core } from "../core/backlog.ts";
 import { openWorkspaceRecords } from "../core/workspace-records.ts";
 import { readWorkspaceProjects } from "../file-system/workspace.ts";
 import { BacklogServer } from "../server/index.ts";
+import { projectIdFromPath, projectPageBase } from "../web/lib/workspace.ts";
 import { getTestCliPath } from "./test-cli.ts";
 import { createTestDirOutsideRepository, initializeFilesystemTestProject, safeCleanup } from "./test-utils.ts";
 
@@ -47,6 +48,72 @@ function post(path: string, value?: unknown) {
 		body: JSON.stringify(value),
 	});
 }
+
+it("updates project routes and removes stale write targets when workspace membership changes", async () => {
+	const path = join(root, "peer");
+	await mkdir(path);
+	const peer = new Core(path);
+	await initializeFilesystemTestProject(peer, "Peer");
+	await peer.createTaskFromInput({ title: "Peer task" });
+	const membership = async () =>
+		(await (await fetch(`${origin}/api/workspace`)).json()).projects.map((entry: { id: string }) => entry.id);
+	try {
+		await writeFile(file, "backlog_directory: records\nprojects:\n  - ../api\n  - ../peer\n");
+		expect(await membership()).toEqual(["api", "peer"]);
+		const response = await fetch(`${origin}/projects/peer/api/task/TASK-1`);
+		expect(response.status).toBe(200);
+		expect((await response.json()).title).toBe("Peer task");
+		await writeFile(file, "backlog_directory: records\nprojects:\n  - ../api\n");
+		const stale = await fetch(`${origin}/projects/peer/api/tasks/TASK-1`, {
+			method: "PUT",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ status: "Done" }),
+		});
+		expect(stale.ok).toBe(false);
+		expect(await membership()).toEqual(["api"]);
+		expect((await fetch(`${origin}/projects/peer/api/tasks`)).status).toBe(404);
+		expect((await peer.fs.loadTask("TASK-1"))?.status).toBe("To Do");
+	} finally {
+		peer.disposeContentStore();
+	}
+});
+
+it("serves a parent project's workspace page when the browser reloads it", async () => {
+	const servicePath = join(root, "api", "service");
+	await mkdir(servicePath);
+	const service = new Core(servicePath);
+	await initializeFilesystemTestProject(service, "Service");
+	try {
+		const config = await project.filesystem.loadConfig();
+		if (!config) throw new Error("Expected the fixture config");
+		await project.filesystem.saveConfig({ ...config, projects: ["./service"] });
+		const workspace = await (await fetch(`${origin}/api/workspace`)).json();
+		expect(workspace.projects.find((entry: { id: string }) => entry.id === "api")?.isSuperproject).toBe(true);
+
+		const page = await fetch(`${origin}${projectPageBase("api")}/decisions/decision-1`, { redirect: "manual" });
+		expect(page.status).toBe(200);
+		expect(page.headers.get("content-type")).toContain("text/html");
+	} finally {
+		service.disposeContentStore();
+	}
+});
+
+it("opens a root task without confusing it with the same task ID in a child", async () => {
+	const workspace = new Core(workspaceDir);
+	const { task } = await workspace.createTaskFromInput({ title: "Coordinate launch" });
+	const child = await project.createTaskFromInput({ title: "Publish API" });
+	expect(task.id).toBe(child.task.id);
+
+	const base = projectPageBase(".");
+	const page = new URL(`${base}/tasks/${task.id}`, origin);
+	expect((await fetch(page)).ok).toBe(true);
+	expect(projectIdFromPath(page.pathname)).toBe(".");
+	expect((await post(`${base}/api/open`)).ok).toBe(true);
+	const detail = await fetch(`${origin}${base}/api/tasks/${task.id}`);
+	expect(await detail.json()).toMatchObject({ title: "Coordinate launch" });
+	const childDetail = await fetch(`${origin}/projects/api/api/tasks/${task.id}`);
+	expect(await childDetail.json()).toMatchObject({ title: "Publish API" });
+});
 
 it("reads and edits superproject records separately and moves only the selected project's decision", async () => {
 	const source = await project.createDecisionFromInput({
@@ -139,7 +206,9 @@ it("validates a moved decision's question in its original project and original d
 	await project.filesystem.saveTask({ ...task, questions: [{ ...task.questions[0], decisionId: moved.id }] });
 	expect((await read()).sourceQuestion).toBeUndefined();
 
-	await project.filesystem.saveTask(task);
+	const current = await project.filesystem.loadTask(task.id);
+	if (!current) throw new Error("Missing source task");
+	await project.filesystem.saveTask({ ...current, questions: task.questions });
 	expect((await read()).sourceQuestion).toEqual(source.sourceQuestion);
 	await writeFile(file, "backlog_directory: records\nprojects:\n  - ../peer\n");
 	expect((await read()).sourceQuestion).toBeUndefined();

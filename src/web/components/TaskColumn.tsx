@@ -51,6 +51,8 @@ interface TaskColumnProps {
   onCleanup?: () => void;
   laneId?: string;
   targetMilestone?: string | null;
+  /** Stacked milestone results keep empty drop targets and their add button in a single row. */
+  compactEmptyOnMobile?: boolean;
   priorityOrder?: string[];
   dateFormat?: string;
   selectedTaskIds?: string[];
@@ -90,6 +92,7 @@ const TaskColumn: React.FC<TaskColumnProps> = ({
   onCleanup,
   laneId,
   targetMilestone,
+  compactEmptyOnMobile,
   priorityOrder,
   dateFormat,
   selectedTaskIds,
@@ -271,13 +274,14 @@ const TaskColumn: React.FC<TaskColumnProps> = ({
   };
 
   const isDropTarget = isDragOver && (dragSourceStatus !== status || (dragSourceLane ?? null) !== (laneId ?? null));
+  const headerOnlyOnMobile = compactEmptyOnMobile && isEmpty && !isDragOver && !isQuickAdding;
 
   return (
     <div
       role={status !== undefined ? 'group' : undefined}
       aria-labelledby={status !== undefined ? headingId : undefined}
       hidden={hidden}
-      className={status === undefined ? 'flex min-h-16 min-w-0 flex-col gap-2' : `flex min-h-24 min-w-0 flex-col gap-2 rounded-panel border p-2 transition-colors duration-200 ${
+      className={status === undefined ? 'flex min-h-16 min-w-0 flex-col gap-2' : `flex min-h-24 min-w-0 flex-col gap-2 rounded-panel border p-2 transition-colors duration-200 ${headerOnlyOnMobile ? 'max-sm:min-h-0 max-sm:py-1' : ''} ${
         isDropTarget
           ? 'border-accent-strong bg-hover'
           : 'border-line-soft bg-surface-2/70'
@@ -336,7 +340,7 @@ const TaskColumn: React.FC<TaskColumnProps> = ({
         </span>
       </div>}
 
-      <div className="space-y-2">
+      <div className={`space-y-2 ${headerOnlyOnMobile ? 'max-sm:hidden' : ''}`}>
         {visibleOrder.map((task, index) => {
           const taskStatus = status ?? resolveSummaryStatus?.(task.status) ?? task.status;
           return <div
@@ -397,13 +401,15 @@ const TaskColumn: React.FC<TaskColumnProps> = ({
       </div>
 
       {status !== undefined && title !== undefined && onQuickCreateTask && (
-        <ColumnQuickAdd
-          columnTitle={title}
-          isOpen={isQuickAdding}
-          onOpen={() => setIsQuickAdding(true)}
-          onClose={() => setIsQuickAdding(false)}
-          onSubmit={(draftTitle, projectKey) => onQuickCreateTask(status, draftTitle, targetMilestone, projectKey)}
-        />
+        <div className={headerOnlyOnMobile ? 'hidden sm:contents' : 'contents'}>
+          <ColumnQuickAdd
+            columnTitle={title}
+            isOpen={isQuickAdding}
+            onOpen={() => setIsQuickAdding(true)}
+            onClose={() => setIsQuickAdding(false)}
+            onSubmit={(draftTitle, projectKey) => onQuickCreateTask(status, draftTitle, targetMilestone, projectKey)}
+          />
+        </div>
       )}
     </div>
   );

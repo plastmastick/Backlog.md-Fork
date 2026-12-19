@@ -1,18 +1,20 @@
 import type { TaskDetail } from "../core/task-detail.ts";
-import type { Task, TaskDecisionNotice } from "../types/index.ts";
+import type { ChecklistItemNumbers, Task, TaskDecisionNotice, WorkflowHistoryEntry } from "../types/index.ts";
 import type { ChecklistItem } from "../ui/checklist.ts";
 import { transformCodePathsPlain } from "../ui/code-path.ts";
 import { formatStatusWithIcon } from "../ui/status-icon.ts";
 import { formatPriorityLabel } from "../utils/priority-config.ts";
 import { sortByTaskId } from "../utils/task-sorting.ts";
-import { formatUtcDateForDisplay, type UtcDateDisplayOptions } from "../utils/utc-date-display.ts";
+import {
+	formatUtcDateForDisplay,
+	formatUtcDateForPlainText,
+	type UtcDateDisplayOptions,
+} from "../utils/utc-date-display.ts";
 import { formatDependencyGraphLines } from "./dependency-graph-text.ts";
 
 export type TaskPlainTextOptions = {
 	filePathOverride?: string;
 };
-
-const plainDateDisplayOptions: UtcDateDisplayOptions = { appendUtcLabel: true };
 
 export function formatDateForDisplay(dateStr: string, options: UtcDateDisplayOptions = {}): string {
 	return formatUtcDateForDisplay(dateStr, options);
@@ -64,7 +66,7 @@ function formatSubtaskLines(subtasks: Array<{ id: string; title: string }>): str
 function formatEntryHeader(label: string, entry: { author?: string; createdDate: string }): string {
 	const parts = [label];
 	if (entry.author) parts.push(entry.author);
-	if (entry.createdDate) parts.push(formatDateForDisplay(entry.createdDate, plainDateDisplayOptions));
+	if (entry.createdDate) parts.push(formatUtcDateForPlainText(entry.createdDate));
 	return parts.join(" - ");
 }
 
@@ -121,9 +123,9 @@ function formatPrimaryMetadataLine(task: TaskDetail): string {
 }
 
 function formatDatesLine(task: Task): string {
-	const parts = [`Created: ${formatDateForDisplay(task.createdDate, plainDateDisplayOptions)}`];
+	const parts = [`Created: ${formatUtcDateForPlainText(task.createdDate)}`];
 	if (task.updatedDate) {
-		parts.push(`Updated: ${formatDateForDisplay(task.updatedDate, plainDateDisplayOptions)}`);
+		parts.push(`Updated: ${formatUtcDateForPlainText(task.updatedDate)}`);
 	}
 	if (task.dueDate) {
 		// A due date is a plain day: no time to mark UTC, and no timezone meaning to explain.
@@ -150,7 +152,10 @@ export function formatTaskPlainText(task: TaskDetail, options: TaskPlainTextOpti
 	}
 
 	if (task.milestone) {
-		lines.push(`Milestone: ${task.milestone}`);
+		// The name says which milestone it is; the ID is the unambiguous value to pass back to commands.
+		const milestone = task.resolvedMilestone;
+		const milestoneLabel = milestone ? `${milestone.title} (${milestone.id})` : task.milestone;
+		lines.push(`Milestone: ${milestoneLabel}`);
 	}
 
 	if (task.parentTaskId) {
@@ -267,5 +272,29 @@ export function formatTaskPlainText(task: TaskDetail, options: TaskPlainTextOpti
 		lines.push("");
 	}
 
+	if (task.workflowHistory?.length) {
+		lines.push("## Workflow History");
+		lines.push(...task.workflowHistory.map(formatWorkflowHistoryLine));
+		lines.push("");
+	}
+
 	return lines.join("\n");
+}
+
+function formatItemNumbers(label: string, numbers: ChecklistItemNumbers): string {
+	const lists: string[] = [];
+	if (numbers.ac) lists.push(`AC ${numbers.ac.map((number) => `#${number}`).join(", ")}`);
+	if (numbers.dod) lists.push(`DoD ${numbers.dod.map((number) => `#${number}`).join(", ")}`);
+	return `${label}: ${lists.join("; ")}`;
+}
+
+/** For example: `- 2026-12-14 20:23 (UTC): Status: To Do -> In Progress | Checked: AC #1, #2` */
+function formatWorkflowHistoryLine(entry: WorkflowHistoryEntry): string {
+	const changes: string[] = [];
+	if (entry.status !== undefined) {
+		changes.push(`Status: ${entry.from === undefined ? entry.status : `${entry.from} -> ${entry.status}`}`);
+	}
+	if (entry.checked) changes.push(formatItemNumbers("Checked", entry.checked));
+	if (entry.unchecked) changes.push(formatItemNumbers("Unchecked", entry.unchecked));
+	return `- ${formatUtcDateForPlainText(entry.at)}: ${changes.join(" | ")}`;
 }

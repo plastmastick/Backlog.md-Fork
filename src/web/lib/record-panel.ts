@@ -2,9 +2,8 @@ import type { Decision, Document, Task } from "../../types";
 import { decisionIdKey } from "../../utils/decision-id";
 import { documentIdKey } from "../../utils/document-id";
 import { type RecordLinkIndices, resolveTaskReference } from "../utils/task-id-links";
-import { createRecordUrlPath, createUrlPath } from "../utils/urlHelpers";
-import { type PageAddress, readTaskRouteState, taskRouteOf } from "./task-links";
-import { readRememberedTaskLayout, TASK_LAYOUT_PATHS } from "./task-view";
+import { createRecordUrlPath } from "../utils/urlHelpers";
+import { type PageAddress, readTaskRouteState, taskPageHref, taskRouteOf } from "./task-links";
 import { projectPageBase } from "./workspace";
 
 export type PanelRecordKind = "task" | "doc" | "decision";
@@ -27,7 +26,7 @@ export interface PanelStackItem {
 export interface ActivePanelRecord {
 	kind: PanelRecordKind;
 	id: string;
-	/** True when rendered by RecordPanelOverlay rather than Layout's primary taskPage route. */
+	/** True for a secondary panel, including a task opened over another task page. */
 	overlay: boolean;
 }
 
@@ -48,13 +47,12 @@ export function resolveRecordFromIndices(
 	const base = projectId ? projectPageBase(projectId) : workspaceRecords ? "/workspace" : "";
 	const task: Task | undefined = resolveTaskReference(indices.tasks, candidate);
 	if (task) {
-		const layoutPath = TASK_LAYOUT_PATHS[readRememberedTaskLayout()];
 		return {
 			kind: "task",
 			id: task.id,
 			title: task.title,
 			status: task.status,
-			href: `${base}${createUrlPath(layoutPath, task.id, task.title)}`,
+			href: taskPageHref(task, projectId, workspaceRecords),
 		};
 	}
 
@@ -93,7 +91,6 @@ export function listAllLinkableRecords(
 ): ResolvedRecordLink[] {
 	const items: ResolvedRecordLink[] = [];
 	const base = projectId ? projectPageBase(projectId) : workspaceRecords ? "/workspace" : "";
-	const layoutPath = TASK_LAYOUT_PATHS[readRememberedTaskLayout()];
 
 	for (const task of indices.tasks.values()) {
 		items.push({
@@ -101,7 +98,7 @@ export function listAllLinkableRecords(
 			id: task.id,
 			title: task.title,
 			status: task.status,
-			href: `${base}${createUrlPath(layoutPath, task.id, task.title)}`,
+			href: taskPageHref(task, projectId, workspaceRecords),
 		});
 	}
 	for (const doc of indices.docs.values()) {
@@ -191,8 +188,7 @@ export function buildOpenPanelNavigation(
 ): { to: string; state: Record<string, unknown>; replace: boolean } {
 	const active = readActivePanelRecord(location);
 	const existingTaskState = readTaskRouteState(location.state);
-	const existingPanelState = readPanelNavigationState(location.state);
-	const priorStack = existingPanelState.panelStack ?? [];
+	const priorStack = active ? (readPanelNavigationState(location.state).panelStack ?? []) : [];
 
 	const sameAsActive = active && active.kind === target.kind && active.id.toUpperCase() === target.id.toUpperCase();
 	const nextStack =
@@ -200,9 +196,10 @@ export function buildOpenPanelNavigation(
 			? [...priorStack, { kind: active.kind, id: active.id, scrollTop: currentScrollTop }]
 			: priorStack;
 
+	const overTask = taskRouteOf(location)?.presentation === "page";
 	const background =
 		existingTaskState.background ??
-		(active
+		(active || overTask
 			? undefined
 			: {
 					pathname: location.pathname,
@@ -216,6 +213,7 @@ export function buildOpenPanelNavigation(
 		state: {
 			...(location.state && typeof location.state === "object" ? (location.state as Record<string, unknown>) : {}),
 			...(background ? { background } : {}),
+			...(overTask && !active ? { returnToTask: true, panelAddress: undefined } : {}),
 			panelStack: nextStack,
 			restorePanelScrollTop: 0,
 		},
@@ -262,6 +260,7 @@ export function buildCloseOverlayPanelNavigation(location: PageAddress & { state
 		...(location.state && typeof location.state === "object" ? (location.state as Record<string, unknown>) : {}),
 	};
 	delete nextState.panelStack;
+	delete nextState.returnToTask;
 	delete nextState.restorePanelScrollTop;
 	return {
 		to: `${location.pathname}${query ? `?${query}` : ""}${location.hash ?? ""}`,

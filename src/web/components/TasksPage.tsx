@@ -1,9 +1,10 @@
+import { useTaskTextSearch } from "../lib/use-task-text-search";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import type { BoardStatusGroup, Milestone, Task } from "../../types";
 import { collectAvailableLabels } from "../../utils/label-filter.ts";
 import { needsFeedback } from "../../utils/task-questions.ts";
-import { applyTaskFilters, createTaskSearchIndex } from "../../utils/task-search.ts";
+import { applyTaskFilters } from "../../utils/task-search.ts";
 import { createTaskHierarchy } from "../../utils/task-subtasks.ts";
 import { isTerminalStatus } from "../../utils/terminal-status.ts";
 import { useAddressBarLocation } from "../contexts/AddressBarLocationContext.tsx";
@@ -34,14 +35,16 @@ import { OpenQuestionsIcon } from "./OpenQuestionsMark";
 import { PageHeader } from "./PageHeader";
 import { RecordFilterTabs } from "./RecordPage";
 import { SuccessToast } from "./SuccessToast";
-import TaskFilterPanel, { projectOptions } from "./TaskFilterPanel";
+import TaskFilterPanel, { MilestoneFilter, projectOptions } from "./TaskFilterPanel";
+import TaskFlowView from "./TaskFlowView";
 import TaskList from "./TaskList";
 import TaskToolbar from "./TaskToolbar";
 import UuidTaskControls from "./UuidTaskControls";
-import { Button, SelectPopover } from "./ui";
+import { Button, Collapsible, SelectPopover } from "./ui";
 
 interface TasksPageProps {
-	/** Which layout this route shows: /tasks is the list, /board the board. */
+	refreshVersion?: number;
+	/** The layout named by the current route. */
 	layout: TaskLayout;
 	/** Every task the page can show before its filters. */
 	tasks: Task[];
@@ -84,13 +87,12 @@ function collectAssignees(tasks: Task[]): string[] {
 }
 
 /**
- * The Tasks page: one set of filters in the URL and two layouts, List (/tasks) and Board (/board), that show the
- * tasks those filters keep. This component owns the filters and the data flow; TaskList shows the tasks, and Board
- * shows them and moves them.
+ * List, Board and Flow share one set of filters in the URL. Flow also needs the full list to show outside blockers.
  */
 export default function TasksPage({
 	layout,
 	tasks,
+	refreshVersion = 0,
 	statuses,
 	boardStatusGroups,
 	availableLabels,
@@ -241,22 +243,15 @@ export default function TasksPage({
 		);
 	};
 
-	// The shared task search narrows the tasks once, for whichever layout shows them. Its index is built only while
-	// there is text to search for.
-	const hasSearchText = filters.search.trim() !== "";
-	const searchIndex = useMemo(
-		() => (hasSearchText ? createTaskSearchIndex(sourceTasks) : undefined),
-		[hasSearchText, sourceTasks],
-	);
+	const search = useTaskTextSearch(sourceTasks, filters.search, recordState, refreshVersion);
 	const allMilestones = useMemo(
 		() => [...milestoneEntities, ...archivedMilestones],
 		[milestoneEntities, archivedMilestones],
 	);
-	// Valid while the browser holds every task. If it holds a part, filter on the server, which runs the same function.
 	const visibleTasks = useMemo(() => {
-		const matches = applyTaskFilters(sourceTasks, toTaskFilterOptions(filters, allMilestones), searchIndex);
+		const matches = applyTaskFilters(search.matches, { ...toTaskFilterOptions(filters, allMilestones), query: undefined });
 		return filters.ready ? matches.filter((task) => "isReady" in task && task.isReady === true) : matches;
-	}, [sourceTasks, filters, allMilestones, searchIndex]);
+	}, [search.matches, filters, allMilestones]);
 
 	const assignees = useMemo(() => collectAssignees(sourceTasks), [sourceTasks]);
 	const roleOptions = useMemo(() => getTaskRoleFilterOptions(sourceTasks), [sourceTasks]);
@@ -275,7 +270,8 @@ export default function TasksPage({
 		() => ({ all: taskHierarchy, visible: visibleTaskHierarchy, isFiltered: filtered }),
 		[taskHierarchy, visibleTaskHierarchy, filtered],
 	);
-	const showsNoMatches = filtered && !effectiveLoading && visibleTasks.length === 0;
+	// Flow shows its own empty state below the milestone picker so the filter stays usable.
+	const showsNoMatches = layout !== "flow" && filtered && !effectiveLoading && visibleTasks.length === 0;
 	const showsEmptyOnboarding =
 		recordState === "active" && !filtered && !effectiveLoading && !effectiveError && sourceTasks.length === 0;
 
@@ -297,8 +293,8 @@ export default function TasksPage({
 	);
 	const priorityChoices = availablePriorities?.length ? availablePriorities : ["high", "medium", "low"];
 	const showStateTabs = layout === "list" && canWrite;
-	const showQuickChips = !isFilterPanelOpen && !effectiveLoading && sourceTasks.length > 0;
-	const activeFilterCount = countActiveFilters(filters);
+	const showQuickChips = layout !== "flow" && !isFilterPanelOpen && !effectiveLoading && sourceTasks.length > 0;
+	const activeFilterCount = countActiveFilters(filters) + Number(layout === "flow" && filters.ready);
 	const boardUuidCreation = canWrite && layout === "board" ? uuidCreation : undefined;
 	const newTask = canWrite && !boardUuidCreation ? onNewTask : undefined;
 
@@ -460,11 +456,12 @@ export default function TasksPage({
 							)}
 						</div>
 					)}
-					{isFilterPanelOpen && (
+					<Collapsible open={isFilterPanelOpen}>
 						<TaskFilterPanel
 							id={FILTER_PANEL_ID}
 							filters={filters}
 							onChange={changeFilters}
+							showReady={layout === "flow"}
 							statuses={statuses}
 							assignees={assignees}
 							roleOptions={roleOptions}
@@ -475,17 +472,17 @@ export default function TasksPage({
 							milestones={milestones}
 							milestoneEntities={milestoneEntities}
 						/>
-					)}
+					</Collapsible>
 				</div>
 			</PageHeader>
 
 			{/* Keyed by layout, so each layout starts at the top. */}
-			<div key={layout} className="flex flex-1 flex-col md:min-h-0 md:overflow-y-auto">
-				{effectiveError ? (
+			<div key={layout} className="ui-view-enter flex flex-1 flex-col md:min-h-0 md:overflow-y-auto">
+				{effectiveError || search.error ? (
 					<div className="panel-gutter py-6">
 						<div className="rounded-control border border-line bg-blocked-bg px-6 py-10 text-center" role="alert">
 							<p className="font-medium text-blocked">{t("tasks.failedToLoad")}</p>
-							<p className="mt-1 text-sm text-blocked">{effectiveError.message}</p>
+							<p className="mt-1 text-sm text-blocked">{(effectiveError ?? search.error)?.message}</p>
 							<Button
 								variant="destructive"
 								className="mt-4"
@@ -498,14 +495,26 @@ export default function TasksPage({
 				) : (
 					<>
 						{showsEmptyOnboarding && <EmptyProjectBanner onCreateTask={newTask} />}
-						{showsNoMatches && (
+						{showsNoMatches && !search.loading && (
 							<p className="panel-gutter py-10 text-center text-sm text-ink-2">{t("tasks.noTasksMatch")}</p>
 						)}
 						{/* Keep the layout mounted while nothing matches; on the board, a focused stage can still be reset. */}
 						<div hidden={layout === "list" && showsNoMatches} className="flex grow flex-col">
-							{layout === "list" ? (
+							{layout === "flow" ? (
+								!effectiveLoading && !showsEmptyOnboarding && (
+									<TaskFlowView
+										tasks={tasks}
+										visibleTasks={visibleTasks}
+										priorities={availablePriorities}
+										filter={!isFilterPanelOpen && (
+											<MilestoneFilter filters={filters} milestones={milestones} milestoneEntities={allMilestones} onChange={changeFilters} />
+										)}
+									/>
+								)
+							) : layout === "list" ? (
 								<TaskList
 									tasks={visibleTasks}
+									recordState={recordState}
 									nesting={nesting}
 									statuses={statuses}
 									priorities={availablePriorities}
@@ -534,6 +543,8 @@ export default function TasksPage({
 									milestoneEntities={milestoneEntities}
 									archivedMilestones={archivedMilestones}
 									laneMode={laneMode}
+									filterKey={filtered ? writeTaskFilters(new URLSearchParams(), filters).toString() : ""}
+									focusMilestone={Boolean(filters.milestone)}
 									availablePriorities={availablePriorities}
 									hideEmptyColumns={hideEmptyColumns}
 									dateFormat={dateFormat}

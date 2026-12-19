@@ -1,6 +1,31 @@
 import { isDeepStrictEqual } from "node:util";
 import { type Document, isCollection, isMap, isNode, isScalar, parseDocument, visit } from "yaml";
+import { CRM_VISIBILITY } from "../core/config-schema.ts";
 import type { BacklogConfig } from "../types/index.ts";
+
+/** These YAML keys belong to startup, not to the editable settings snapshot. */
+export function readUpgradeSettings(document: Document) {
+	const settings: Pick<BacklogConfig, "dataSchemaVersion" | "manageAgentInstructions"> = {};
+	if (!isMap(document.contents)) return settings;
+	for (const { key, value } of document.contents.items) {
+		if (!isScalar(key)) continue;
+		if (key.value === "data_schema_version") {
+			if (settings.dataSchemaVersion !== undefined) throw new Error("Duplicate data_schema_version.");
+			// YAML floats such as 2.0 also become the JavaScript number 2.
+			if (!isScalar(value) || (value.value !== 1 && value.value !== 2) || /[.eE]/.test(value.source ?? "")) {
+				throw new Error("data_schema_version must be the integer 1 or 2.");
+			}
+			settings.dataSchemaVersion = value.value;
+		} else if (key.value === "manage_agent_instructions") {
+			if (settings.manageAgentInstructions !== undefined) throw new Error("Duplicate manage_agent_instructions.");
+			if (!isScalar(value) || typeof value.value !== "boolean") {
+				throw new Error("manage_agent_instructions must be true or false.");
+			}
+			settings.manageAgentInstructions = value.value;
+		}
+	}
+	return settings;
+}
 
 function commentsIn(value: unknown): string {
 	if (!isNode(value)) return "";
@@ -46,17 +71,33 @@ export function serializeConfig(config: BacklogConfig, original: string | undefi
 		filesystem_only: config.filesystemOnly,
 		zero_padded_ids: config.zeroPaddedIds,
 		bypass_git_hooks: config.bypassGitHooks,
+		auto_assign_document_ids: config.autoAssignDocumentIds,
 		check_active_branches: config.checkActiveBranches,
 		active_branch_days: config.activeBranchDays,
 		onStatusChange: config.onStatusChange || undefined,
 		task_prefix: config.prefixes?.task || undefined,
 		backlog_directory: config.backlogDirectory || undefined,
 	};
+	for (const [key, field] of Object.entries(CRM_VISIBILITY)) {
+		if (typeof config[field] === "boolean") values[key] = config[field];
+	}
+	return patchConfigValues(original, path, values);
+}
+
+/** A project upgrade changes only its own keys and must not fill in unrelated defaults. */
+export function patchConfigValues(original: string | undefined, path: string, values: Record<string, unknown>): string {
 	try {
-		const document: Document = parseDocument(original ?? "", { uniqueKeys: false });
+		// Re-init and ordinary saves must preserve opaque integers just like the first upgrade write.
+		const document: Document = parseDocument(original ?? "", { uniqueKeys: false, intAsBigInt: true });
 		if (document.errors.length) throw document.errors[0];
+		visit(document, {
+			Scalar(_, node) {
+				if (typeof node.value === "bigint" && Number.isSafeInteger(Number(node.value))) node.value = Number(node.value);
+			},
+		});
 		if (!document.contents) document.contents = document.createNode({});
 		if (!isMap(document.contents)) throw new Error("Expected a YAML mapping of settings.");
+		readUpgradeSettings(document);
 		const mapping = document.contents;
 		const previous = document.toJS() as Record<string, unknown>;
 		for (const [key, value] of Object.entries(values)) {

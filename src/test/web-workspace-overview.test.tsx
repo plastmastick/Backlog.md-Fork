@@ -4,10 +4,14 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { renderToStaticMarkup } from "react-dom/server";
+import { withReadiness } from "../core/task-detail.ts";
 import type { TaskQuestion } from "../types";
 import SuperprojectTasksView from "../web/components/SuperprojectTasksView";
 import WorkspaceOverview from "../web/components/WorkspaceOverview";
+import WorkspacePage from "../web/components/WorkspacePage";
+import { WorkspaceProvider } from "../web/contexts/WorkspaceContext";
 import { overviewTaskProject } from "../web/lib/task-links";
+import { projectIdFromPath } from "../web/lib/workspace";
 import { labelWorkspaceProjects, readWorkspaceProject, type WorkspaceProjectView } from "../web/lib/workspace-overview";
 import { findCombobox, readComboboxChoices } from "./react-dom-input.ts";
 
@@ -92,12 +96,13 @@ it("shows working-copy counts and keeps tasks, open questions, proposed decision
 	expect(views.map((view) => view.openTasks)).toEqual([3, 4]);
 	const html = renderToStaticMarkup(
 		<MemoryRouter>
-			<WorkspaceOverview projects={[...views, { id: "missing", path: "/missing", error: "Directory missing" }]} />
+			<WorkspaceOverview scopeEntry={{ ...views[0]!, id: "." }} projects={[...views, { id: "missing", path: "/missing", error: "Directory missing" }]} />
 		</MemoryRouter>,
 	);
 	const dom = new JSDOM(html).window.document;
-	// Each project waits on one question entry, one proposed decision and one drafts entry.
-	expect(dom.querySelector("section h2 span")?.textContent).toBe("6");
+	// The root and two projects each have one task with questions, one proposal and two drafts.
+	expect(dom.querySelector("section h2 span")?.textContent).toBe("12");
+	expect(dom.querySelector('.overview-waiting[href="/projects/@root/drafts"]')).not.toBeNull();
 	for (const name of names) {
 		const card = dom.querySelector(`article[aria-label="${name}"]`)!;
 		expect(card.querySelector("h3 a")?.getAttribute("href")).toBe(`/projects/${name}`);
@@ -129,10 +134,114 @@ it("shows working-copy counts and keeps tasks, open questions, proposed decision
 	expect(
 		[...dom.querySelectorAll(".overview-completed")].map((link) => link.getAttribute("href")),
 	).toEqual([
+		"/projects/@root/board/TASK-4/first-task-4",
 		"/projects/First/board/TASK-4/first-task-4",
 		"/projects/Second/board/TASK-4/second-task-4",
 	]);
 	expect(dom.querySelector('[role="alert"]')?.textContent).toBe("Directory missing");
+});
+
+it("keeps root and child links distinct in All Tasks, including independent rows next to Flow paths", async () => {
+	const dom = new JSDOM("<div id='app'></div>", { url: "http://localhost/tasks" });
+	const previous = {
+		window: globalThis.window,
+		document: globalThis.document,
+		Node: globalThis.Node,
+		Element: globalThis.Element,
+		WebSocket: globalThis.WebSocket,
+		Event: globalThis.Event,
+		CustomEvent: globalThis.CustomEvent,
+		IS_REACT_ACT_ENVIRONMENT: Reflect.get(globalThis, "IS_REACT_ACT_ENVIRONMENT"),
+	};
+	Object.assign(globalThis, {
+		window: dom.window,
+		document: dom.window.document,
+		Node: dom.window.Node,
+		Element: dom.window.Element,
+		Event: dom.window.Event,
+		CustomEvent: dom.window.CustomEvent,
+		IS_REACT_ACT_ENVIRONMENT: true,
+		localStorage: dom.window.localStorage,
+		WebSocket: class { close() {} },
+	});
+
+	const mount = document.getElementById("app")!;
+	const root = createRoot(mount);
+	let projects = [{ id: "root", path: "./root" }];
+	globalThis.fetch = (async (input: RequestInfo | URL) => {
+		const url = new URL(String(input), "http://localhost");
+		if (url.pathname === "/api/workspace") return Response.json({ mode: "workspace", rootName: "Platform", projects });
+		if (!url.pathname.endsWith("/api/overview")) return Response.json({});
+		const name = projectIdFromPath(url.pathname) === "root" ? "Child" : "Platform";
+		const statuses = ["To Do", "Done"];
+		const tasks = [
+			{ id: "TASK-1", title: name + " launch", dependencies: [] },
+			...(name === "Child" ? [
+				{ id: "TASK-2", title: "Build", dependencies: [] },
+				{ id: "TASK-3", title: "Ship", dependencies: ["TASK-2"] },
+				{ id: "TASK-4", title: "Investigate", dependencies: ["TASK-99"] },
+			] : []),
+		].map((task) => ({ ...task, status: "To Do", labels: [], assignee: [], createdDate: "2026-12-01" }));
+		return Response.json({
+			config: { projectName: name, statuses },
+			openTasks: tasks.length,
+			statusCounts: [["To Do", tasks.length], ["Done", 0]],
+			tasks: withReadiness(tasks, { tasks, statuses, archivedTasks: [] }),
+			decisions: [],
+			drafts: [],
+		});
+	}) as typeof fetch;
+	try {
+		await act(async () => {
+			root.render(
+				<WorkspaceProvider rootName="Platform" projects={[{ id: "root", path: "./root" }]}>
+					<WorkspacePage />
+				</WorkspaceProvider>,
+			);
+		});
+		expect(mount.querySelector('nav a[href="/tasks"]')?.textContent).toContain("5");
+		const checkOwners = () => {
+			const links = [...mount.querySelectorAll<HTMLAnchorElement>('main a[href*="/TASK-1/"]')];
+			expect(links).toHaveLength(2);
+			for (const [title, owner] of [["Platform launch", "."], ["Child launch", "root"]] as const) {
+				const link = links.find((item) => item.textContent?.includes(title))!;
+				expect(overviewTaskProject(new URL(link.href))).toBe(owner);
+			}
+		};
+		checkOwners();
+		const buttons = () => [...mount.querySelectorAll<HTMLButtonElement>("main button")];
+		const click = (name: string) => act(() => buttons().find((button) => button.textContent?.includes(name))!.click());
+		await click("Flow");
+		checkOwners();
+		expect(mount.querySelector("main")?.textContent).toContain("2 Ready");
+		expect(buttons().some((button) => button.textContent?.includes("launch"))).toBe(false);
+		await click("Ship");
+		await click("Show blocker");
+		expect(mount.querySelector('main a[href*="/TASK-2/"]')?.textContent).toContain("Build");
+		await click("Investigate");
+		expect(mount.querySelector("main")?.textContent).toContain("TASK-99");
+		await click("Filter");
+		await click("Ready");
+		checkOwners();
+		expect(mount.querySelector("main")?.textContent).not.toContain("Ship");
+		await click("List");
+		expect(buttons().find((button) => button.textContent === "Ready")?.getAttribute("aria-pressed")).toBe("true");
+		projects = [];
+		await act(async () => {
+			window.dispatchEvent(new Event("focus"));
+		});
+		expect(mount.querySelector('nav a[href="/tasks"]')?.textContent).toContain("1");
+		expect(mount.querySelector("main")?.textContent).not.toContain("Child launch");
+		projects = [{ id: "root", path: "./root" }];
+		await act(async () => {
+			window.dispatchEvent(new Event("focus"));
+		});
+		checkOwners();
+	} finally {
+		act(() => root.unmount());
+		Object.assign(globalThis, previous);
+		dom.window.close();
+	}
 });
 
 it("identifies two checkouts with the same display name in mixed project lists", () => {

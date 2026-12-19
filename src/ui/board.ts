@@ -1,4 +1,4 @@
-import { box, list } from "neo-neo-bblessed";
+import blessed, { box, list } from "neo-neo-bblessed";
 import {
 	type BoardLayout,
 	buildKanbanStatusGroups,
@@ -6,6 +6,8 @@ import {
 	generateMilestoneGroupedBoard,
 } from "../board.ts";
 import { type Core, createRuntimeCore } from "../core/backlog.ts";
+import { needsCompletionOverride, TaskCompletionConflict } from "../core/task-completion.ts";
+import { loadTaskDetail } from "../core/task-detail.ts";
 import type { LabelMatchMode, Milestone, Task, TaskCreateInput } from "../types/index.ts";
 import { copyToClipboard } from "../utils/clipboard.ts";
 import { areLabelSelectionsEqual, collectAvailableLabels } from "../utils/label-filter.ts";
@@ -13,11 +15,11 @@ import { createMilestoneFilterValueResolver } from "../utils/milestone-filter.ts
 import { getPriorityOptions } from "../utils/priority-config.ts";
 import { canonicalTaskId } from "../utils/task-id.ts";
 import { applyTaskFilters, createTaskSearchIndex } from "../utils/task-search.ts";
-import { compareTaskIds, sortTasks } from "../utils/task-sorting.ts";
+import { sortByOrdinal, sortTasks } from "../utils/task-sorting.ts";
+import { createTaskHierarchy, findTopLevelTasks } from "../utils/task-subtasks.ts";
 import { getTaskTypeValues, resolveTaskTypeValues } from "../utils/task-type-config.ts";
 import { taskContentSignature } from "../utils/task-watcher.ts";
 import { isTerminalStatus } from "../utils/terminal-status.ts";
-import { formatUtcDateForDisplay } from "../utils/utc-date-display.ts";
 import { bindClickableFooterBox } from "./components/action-bar.ts";
 import { openConfirmPopup } from "./components/confirm-popup.ts";
 import { createFilterHeader, type FilterHeader, type FilterState } from "./components/filter-header.ts";
@@ -29,7 +31,9 @@ import {
 } from "./components/filter-popup.ts";
 import type { BoundaryNavigationKey } from "./components/generic-list.ts";
 import { openHelpPopup } from "./components/help-popup.ts";
+import { canReadTaskArchitecture, openTaskArchitecture } from "./components/task-architecture.ts";
 import { openTaskComposer, type TaskComposerOptions } from "./components/task-composer.ts";
+import { openTaskFlow } from "./components/task-flow.ts";
 import {
 	type FooterHitZone,
 	formatFooterContent,
@@ -38,8 +42,7 @@ import {
 } from "./footer-content.ts";
 import { getStatusIcon } from "./status-icon.ts";
 import { archiveTaskFromTui, formatArchiveNotice, formatEditTaskOutcomeNotice } from "./task-lifecycle.ts";
-import { createTaskRowPrefix, type TaskRowPrefix } from "./task-row-prefix.ts";
-import { formatTaskTypeBadge } from "./task-type.ts";
+import { createTaskRowFormatter } from "./task-row.ts";
 import {
 	createTaskPopup,
 	resolveListBoundaryNavigation,
@@ -116,11 +119,6 @@ export function hasMoveBlockingBoardFilters(filters: BoardSharedFilters): boolea
 	);
 }
 
-type MutableList = ListInterface & {
-	selected?: number;
-	setItem?: (index: number, content: string) => void;
-};
-
 type ColumnView = {
 	status: string;
 	tasks: Task[];
@@ -131,51 +129,20 @@ type ColumnView = {
 	highlightedIndex?: number;
 };
 
-function buildColumnTasks(items: Task[], byId: Map<string, Task>, completed: boolean): Task[] {
-	const topLevel: Task[] = [];
-	const childrenByParent = new Map<string, Task[]>();
-	const sorted = items.slice().sort((a, b) => {
-		// Use ordinal for custom sorting if available
-		const aOrd = a.ordinal;
-		const bOrd = b.ordinal;
-
-		// If both have ordinals, compare them
-		if (typeof aOrd === "number" && typeof bOrd === "number") {
-			if (aOrd !== bOrd) return aOrd - bOrd;
-		} else if (typeof aOrd === "number") {
-			// Only A has ordinal -> A comes first
-			return -1;
-		} else if (typeof bOrd === "number") {
-			// Only B has ordinal -> B comes first
-			return 1;
-		}
-
-		if (completed) {
-			return compareTaskIds(b.id, a.id);
-		}
-
-		return compareTaskIds(a.id, b.id);
-	});
-
-	for (const task of sorted) {
-		const parent = task.parentTaskId ? byId.get(task.parentTaskId) : undefined;
-		if (parent && parent.status === task.status) {
-			const existing = childrenByParent.get(parent.id) ?? [];
-			existing.push(task);
-			childrenByParent.set(parent.id, existing);
-			continue;
-		}
-		topLevel.push(task);
-	}
-
+function buildColumnTasks(items: Task[], completed: boolean): Task[] {
+	const hierarchy = createTaskHierarchy(items);
+	const roots = findTopLevelTasks(items, hierarchy);
+	const pending = sortByOrdinal(roots, completed ? "descending" : "ascending").reverse();
 	const ordered: Task[] = [];
-	for (const task of topLevel) {
-		ordered.push(task);
-		const subs = childrenByParent.get(task.id) ?? [];
-		subs.sort((a, b) => compareTaskIds(a.id, b.id));
-		ordered.push(...subs);
-	}
+	const shown = new Set<Task>();
 
+	// Visit each parent before its children, even when hand-edited links form a cycle.
+	for (let task = pending.pop(); task; task = pending.pop()) {
+		if (shown.has(task)) continue;
+		shown.add(task);
+		ordered.push(task);
+		pending.push(...sortByOrdinal(hierarchy.subtasksOf(task)).reverse());
+	}
 	return ordered;
 }
 
@@ -185,60 +152,12 @@ export function prepareBoardColumns(
 	columnOrder = configuredStatuses,
 ): ColumnData[] {
 	const { orderedStatuses, groupedTasks } = buildKanbanStatusGroups(tasks, columnOrder);
-	const byId = new Map<string, Task>(tasks.map((task) => [task.id, task]));
 
 	return orderedStatuses.map((status) => {
 		const items = groupedTasks.get(status) ?? [];
-		const orderedTasks = buildColumnTasks(items, byId, isTerminalStatus(status, configuredStatuses));
+		const orderedTasks = buildColumnTasks(items, isTerminalStatus(status, configuredStatuses));
 		return { status, tasks: orderedTasks };
 	});
-}
-
-export function formatTaskListItem(
-	task: Task,
-	isMoving = false,
-	dateFormat?: string,
-	// Board columns already name the status, so the prefix here is progress alone. Rendering a
-	// lone row aligns it against itself.
-	formatPrefix: TaskRowPrefix = createTaskRowPrefix([task], { showStatus: false }),
-): string {
-	const assignee = task.assignee?.[0]
-		? ` {cyan-fg}${task.assignee[0].startsWith("@") ? task.assignee[0] : `@${task.assignee[0]}`}{/}`
-		: "";
-	const labels = task.labels?.length ? ` {yellow-fg}[${task.labels.join(", ")}]{/}` : "";
-	const dueDate = task.dueDate ? ` {gray-fg}(due ${formatUtcDateForDisplay(task.dueDate, { dateFormat })}){/}` : "";
-	const typeBadge = formatTaskTypeBadge(task.type);
-	const type = typeBadge ? ` ${typeBadge}` : "";
-	const isCrossBranch = Boolean((task as Task & { branch?: string }).branch);
-	const branch = isCrossBranch ? ` {green-fg}(${(task as Task & { branch?: string }).branch}){/}` : "";
-	// The prefix stays outside the row-level color tags: its own {/} would close them, and
-	// keeping it there also holds the reserved columns still while a task moves.
-	const prefix = formatPrefix(task);
-
-	// Cross-branch tasks are dimmed to indicate read-only status
-	const content = `{bold}${task.id}{/bold}${type}${dueDate} - ${task.title}${assignee}${labels}${branch}`;
-	if (isMoving) {
-		return `${prefix}{magenta-fg}► ${content}{/}`;
-	}
-	if (isCrossBranch) {
-		return `${prefix}{gray-fg}${content}{/}`;
-	}
-	return `${prefix}${content}`;
-}
-
-function buildRenderedTaskListItems(
-	tasks: Task[],
-	movingTaskIds?: ReadonlySet<string>,
-	dateFormat?: string,
-): { rich: string[]; plain: string[] } {
-	const formatPrefix = createTaskRowPrefix(tasks, { showStatus: false });
-	const rich = tasks.map((task) =>
-		formatTaskListItem(task, movingTaskIds?.has(task.id) ?? false, dateFormat, formatPrefix),
-	);
-	return {
-		rich,
-		plain: rich.map((item) => stripBlessedFgTags(item)),
-	};
 }
 
 function formatColumnLabel(status: string, count: number, configuredStatuses: string[]): string {
@@ -410,7 +329,7 @@ export async function renderBoardTui(
 		const isEmbedded = Boolean(options?.embedded);
 		const isExternalOverlayOpen = () => Boolean(options?.isOverlayOpen?.());
 		const screen = options?.screen ?? createScreen({ title: formatTuiTitle("Board", options?.projectName) });
-		const keys = createScopedKeyBinder(screen, isExternalOverlayOpen);
+		const keys = createScopedKeyBinder(screen, () => isExternalOverlayOpen() || Boolean(filterHeader?.isSearching()));
 		const container = box({
 			parent: options?.parent ?? screen,
 			width: "100%",
@@ -456,7 +375,6 @@ export async function renderBoardTui(
 		let taskCreationOpen = false;
 		let taskCreationPendingUpdate = false;
 		let pendingSearchWrap: "to-first" | "to-last" | null = null;
-		let programmaticColumnSelection = false;
 		let renderingView = false;
 		let fallbackCore: Core | null = null;
 		// Board mutations reuse the caller's Core so every surface reads the same project root.
@@ -672,7 +590,7 @@ export async function renderBoardTui(
 		const columnWidthFor = (count: number) => Math.max(1, Math.floor(100 / Math.max(1, count)));
 
 		const getSelectedRowIndex = (column: ColumnView): number => {
-			const selected = (column.list as MutableList).selected ?? 0;
+			const selected = column.list.selected ?? 0;
 			return Math.max(0, Math.min(selected, Math.max(0, column.tasks.length - 1)));
 		};
 
@@ -680,7 +598,7 @@ export async function renderBoardTui(
 			if (index < 0 || index >= column.tasks.length) return;
 			const content = usePlain ? column.plainItems[index] : column.richItems[index];
 			if (!content) return;
-			(column.list as MutableList).setItem?.(index, content);
+			column.list.setItem?.(index, content);
 		};
 
 		const syncColumnSelectionDisplay = (column: ColumnView | undefined, active: boolean) => {
@@ -701,65 +619,20 @@ export async function renderBoardTui(
 				return;
 			}
 			const nextIndex = Math.max(0, Math.min(index, column.tasks.length - 1));
-			programmaticColumnSelection = true;
-			try {
-				column.list.select(nextIndex);
-			} finally {
-				programmaticColumnSelection = false;
-			}
-			(column.list as MutableList).selected = nextIndex;
+			column.list.select(nextIndex);
 			syncColumnSelectionDisplay(column, active);
 		};
 
-		const getFormattedItems = (tasks: Task[]) =>
-			buildRenderedTaskListItems(tasks, moveOp ? new Set(getMoveSetIds(moveOp)) : undefined, options?.dateFormat);
+		const getFormattedItems = (tasks: Task[], taskList: ListInterface) => {
+			const width = typeof taskList.width === "number" ? taskList.width : getTerminalWidth();
+			const formatRow = createTaskRowFormatter(tasks, { view: "board", width, dateFormat: options?.dateFormat });
+			const moving = moveOp ? new Set(getMoveSetIds(moveOp)) : undefined;
+			const rich = tasks.map((task) => formatRow(task, moving?.has(task.id)));
+			return { rich, plain: rich.map((item) => stripBlessedFgTags(item)) };
+		};
 
 		const canHandleColumnPointer = (): boolean =>
-			!programmaticColumnSelection &&
-			!renderingView &&
-			!popupOpen &&
-			!filterPopupOpen &&
-			!modalOpen &&
-			!isExternalOverlayOpen();
-
-		const handleMoveRowClick = (column: ColumnView, rowIndex: number, confirmMove: boolean): void => {
-			if (!moveOp || movePending) return;
-			if (confirmMove) {
-				void performTaskMove();
-				return;
-			}
-			collapseHighlight();
-			moveOp.targetStatus = column.status;
-			moveOp.targetIndex = Math.max(0, Math.min(rowIndex, Math.max(0, column.tasks.length - 1)));
-			renderView();
-		};
-
-		const handleTaskRowClick = (colIndex: number, selected: unknown, confirmMove: boolean): void => {
-			if (!canHandleColumnPointer()) return;
-			const column = columns[colIndex];
-			if (!column) return;
-			const rowIndex = typeof selected === "number" ? selected : getSelectedRowIndex(column);
-			if (moveOp && !movePending) {
-				handleMoveRowClick(column, rowIndex, confirmMove);
-				return;
-			}
-			if (currentCol !== colIndex) {
-				setColumnActiveState(columns[currentCol], false);
-				currentCol = colIndex;
-			}
-			(column.list as MutableList).selected = rowIndex;
-			currentFocus = "board";
-			setColumnActiveState(column, true);
-			filterHeader?.setBorderColor(getTuiTheme().borderMuted);
-			updateFooter();
-			const task = column.tasks[rowIndex];
-			if (task) {
-				options?.onTaskSelect?.(task);
-				void openTaskPopup(task);
-				return;
-			}
-			if (!renderingView) screen.render();
-		};
+			!renderingView && !movePending && !popupOpen && !filterPopupOpen && !modalOpen && !isExternalOverlayOpen();
 
 		const createColumnViews = (data: ColumnData[]) => {
 			clearColumns();
@@ -794,53 +667,79 @@ export async function renderBoardTui(
 					style: { bg: "default", selected: {} },
 				}) as ListInterface;
 
-				const renderedItems = getFormattedItems(columnData.tasks);
+				const renderedItems = getFormattedItems(columnData.tasks, taskList);
 				taskList.setItems(renderedItems.rich);
-				columns.push({
+				const column: ColumnView = {
 					status: columnData.status,
 					tasks: columnData.tasks,
 					list: taskList,
 					box: columnBox,
 					richItems: renderedItems.rich,
 					plainItems: renderedItems.plain,
-				});
+				};
+				columns.push(column);
 
 				columnBox.on("click", () => {
-					if (popupOpen || filterPopupOpen || modalOpen || isExternalOverlayOpen()) return;
-					if (moveOp && !movePending) {
+					if (!canHandleColumnPointer()) return;
+					if (moveOp) {
 						collapseHighlight();
-						if (moveOp.targetStatus !== columnData.status) {
-							const size = getTargetColumnSize(columnData.status);
-							moveOp.targetStatus = columnData.status;
+						if (moveOp.targetStatus !== column.status) {
+							const size = getTargetColumnSize(column.status);
+							moveOp.targetStatus = column.status;
 							moveOp.targetIndex = Math.min(moveOp.targetIndex, size);
 							renderView();
 						}
 						return;
 					}
-					if (columnData.tasks.length === 0 || currentCol !== idx || currentFocus !== "board") {
+					if (column.tasks.length === 0 || currentCol !== idx || currentFocus !== "board") {
 						focusColumn(idx);
 					}
 				});
 
-				taskList.on("select item", (_item: unknown, selected: unknown) => {
-					handleTaskRowClick(idx, selected, false);
-				});
-
-				taskList.on("select", (_item: unknown, selected: unknown) => {
-					handleTaskRowClick(idx, selected, true);
-				});
-
-				taskList.on("focus", () => {
+				const activateColumn = () => {
 					if (popupOpen || filterPopupOpen || modalOpen || isExternalOverlayOpen()) return;
 					if (currentCol !== idx) {
 						setColumnActiveState(columns[currentCol], false);
 						currentCol = idx;
 					}
-					setColumnActiveState(columns[currentCol], true);
+					setColumnActiveState(column, true);
 					currentFocus = "board";
 					filterHeader?.setBorderColor(theme.borderMuted);
 					updateFooter();
 					if (!renderingView) screen.render();
+				};
+				taskList.on("focus", activateColumn);
+
+				const previewMove = (rowIndex: number) => {
+					if (!moveOp) return;
+					collapseHighlight();
+					moveOp.targetStatus = column.status;
+					moveOp.targetIndex = rowIndex;
+					renderView();
+				};
+
+				// The list updates its selection before both events. Only a row click can activate a task.
+				const onWheel = () => {
+					if (!canHandleColumnPointer() || column.tasks.length === 0) return;
+					if (moveOp) previewMove(getSelectedRowIndex(column));
+					else activateColumn();
+				};
+				taskList.on("element wheelup", onWheel);
+				taskList.on("element wheeldown", onWheel);
+				taskList.on("element click", (item: unknown) => {
+					if (!canHandleColumnPointer()) return;
+					const rowIndex = getSelectedRowIndex(column);
+					if (item !== taskList.items[rowIndex]) return;
+					const task = column.tasks[rowIndex];
+					if (!task) return;
+					if (moveOp) {
+						if (task.id === moveOp.taskId) void performTaskMove();
+						else previewMove(rowIndex);
+						return;
+					}
+					activateColumn();
+					options?.onTaskSelect?.(task);
+					void openTaskPopup(task);
 				});
 			});
 		};
@@ -926,7 +825,7 @@ export async function renderBoardTui(
 				if (!column) return;
 				column.status = columnData.status;
 				column.tasks = columnData.tasks;
-				const renderedItems = getFormattedItems(columnData.tasks);
+				const renderedItems = getFormattedItems(columnData.tasks, column.list);
 				column.richItems = renderedItems.rich;
 				column.plainItems = renderedItems.plain;
 				column.highlightedIndex = undefined;
@@ -982,27 +881,6 @@ export async function renderBoardTui(
 			return columns;
 		};
 
-		const focusFilterControl = (filterId: "search" | "type" | "priority" | "milestone" | "labels") => {
-			if (!filterHeader) return;
-			switch (filterId) {
-				case "search":
-					filterHeader.focusSearch();
-					break;
-				case "type":
-					filterHeader.focusType();
-					break;
-				case "priority":
-					filterHeader.focusPriority();
-					break;
-				case "milestone":
-					filterHeader.focusMilestone();
-					break;
-				case "labels":
-					filterHeader.focusLabels();
-					break;
-			}
-		};
-
 		const openFilterPicker = async (filterId: "type" | "priority" | "milestone" | "labels") => {
 			if (filterPopupOpen || modalOpen || isExternalOverlayOpen() || moveOp || !filterHeader) {
 				return;
@@ -1026,7 +904,7 @@ export async function renderBoardTui(
 				renderView();
 			} finally {
 				filterPopupOpen = false;
-				focusFilterControl(filterId);
+				filterHeader.focus(filterId);
 				screen.render();
 			}
 		};
@@ -1100,23 +978,22 @@ export async function renderBoardTui(
 				const filterFocus = filterHeader?.getCurrentFocus();
 				if (filterFocus === "search") {
 					setFooterContent(
-						" {cyan-fg}[←/→]{/} Cursor (edge=Prev/Next) | {cyan-fg}[↑/↓]{/} Back to Board | {cyan-fg}[Esc]{/} Cancel | {gray-fg}(Live search){/}",
+						" {cyan-fg}[←/→]{/}Cursor (edge=Prev/Next) | {cyan-fg}[↑/↓]{/}Back to Board | {cyan-fg}[Esc]{/}Cancel | {gray-fg}(Live search){/}",
 					);
 					syncBoardAreaLayout();
 					return;
 				}
-				setFooterContent(
-					" {cyan-fg}[Enter/Space]{/} Open Picker | {cyan-fg}[←/→]{/} Prev/Next | {cyan-fg}[Esc]{/} Back",
-				);
+				setFooterContent(" {cyan-fg}[Enter/Space]{/}Open Picker | {cyan-fg}[←/→]{/}Prev/Next | {cyan-fg}[Esc]{/}Back");
 				syncBoardAreaLayout();
 				return;
 			}
 			if (moveOp) {
 				setFooterContent(
-					" {green-fg}MOVE MODE{/} | {cyan-fg}[←→]{/} Change Column | {cyan-fg}[↑↓]{/} Reorder | {cyan-fg}[Shift+↑↓]{/} Highlight | {cyan-fg}[Shift+M]{/} Select | {cyan-fg}[Enter]{/} Confirm | {cyan-fg}[Esc]{/} Cancel",
+					" {green-fg}MOVE MODE{/} | {cyan-fg}[←→]{/}Change Column | {cyan-fg}[↑↓]{/}Reorder | {cyan-fg}[Shift+↑↓]{/}Highlight | {cyan-fg}[Shift+M]{/}Select | {cyan-fg}[Enter]{/}Confirm | {cyan-fg}[Esc]{/}Cancel",
 				);
 			} else {
 				const base = getBoardFooterContent({
+					hasSelection: getSelectedTaskId() !== undefined,
 					hasRepoSwitcher: Boolean(options?.superprojectSwitcher),
 					hasStats: Boolean(options?.onStatisticsPress),
 				});
@@ -1294,7 +1171,7 @@ export async function renderBoardTui(
 		keys.bind(["/", "C-f"], () => {
 			if (popupOpen || filterPopupOpen || modalOpen || moveOp) return;
 			pendingSearchWrap = null;
-			focusFilterControl("search");
+			filterHeader?.focus("search");
 			updateFooter();
 		});
 
@@ -1456,7 +1333,7 @@ export async function renderBoardTui(
 				} else {
 					pendingSearchWrap = direction === "up" ? "to-last" : "to-first";
 				}
-				focusFilterControl("search");
+				filterHeader?.focus("search");
 				updateFooter();
 				screen.render();
 				return;
@@ -1521,7 +1398,11 @@ export async function renderBoardTui(
 		const openTaskEditor = async (task: Task) => {
 			try {
 				const core = await getCore();
-				const result = await core.editTaskInTui(task.id, screen, task);
+				const result = await runWithModalGuard(() =>
+					core.editTaskInTui(task.id, screen, task, (message) =>
+						openConfirmPopup({ screen, title: "Confirm task change", message: blessed.helpers.escape(message) }),
+					),
+				);
 				const notice = formatEditTaskOutcomeNotice(task, result);
 				if (result.reason) {
 					showTransientFooter(notice);
@@ -1577,8 +1458,13 @@ export async function renderBoardTui(
 				);
 			};
 
-			const popup = await createTaskPopup(screen, task, {
-				resolveMilestoneLabel,
+			const files = options?.core?.filesystem;
+			const detail = options?.core && task.milestone ? await loadTaskDetail(options.core, task) : task;
+			const popup = await createTaskPopup(screen, detail, {
+				onArchitecture:
+					files && canReadTaskArchitecture(files, task)
+						? () => runWithModalGuard(() => openTaskArchitecture(screen, files, task))
+						: undefined,
 				dateFormat: options?.dateFormat,
 				configuredPriorities: options?.priorities,
 				configuredStatuses: configuredWorkflowStatuses,
@@ -1688,6 +1574,27 @@ export async function renderBoardTui(
 			return settle;
 		};
 
+		// Ask once for the selection, before a batch can move any of the cards.
+		const confirmCompletion = async (ids: string[], targetStatus: string): Promise<boolean | null> => {
+			const moving = new Set(ids);
+			const needsConfirmation = currentTasks.some(
+				(task) =>
+					moving.has(task.id) && needsCompletionOverride(task, targetStatus, configuredWorkflowStatuses, task.status),
+			);
+			if (!needsConfirmation) return false;
+			const confirmed = await runWithModalGuard(() =>
+				openConfirmPopup({
+					screen,
+					title: "Confirm completion",
+					message: "Some acceptance criteria are unchecked. Finish anyway?",
+				}),
+			);
+			if (confirmed) return true;
+			moveOp = null;
+			renderView();
+			return null;
+		};
+
 		/** Confirm a move with recruited tasks: the whole set lands as one block at the preview position. */
 		const performSetMove = async () => {
 			if (!moveOp || movePending) return;
@@ -1720,6 +1627,8 @@ export async function renderBoardTui(
 
 			const settleMoveWrite = beginMoveWrite();
 			try {
+				const force = await confirmCompletion(taskIds, targetStatus);
+				if (force === null) return;
 				const core = await getCore();
 				const config = await core.fs.loadConfig();
 
@@ -1727,6 +1636,7 @@ export async function renderBoardTui(
 					taskIds,
 					targetStatus,
 					orderedTaskIds,
+					force,
 					autoCommit: config?.autoCommit ?? false,
 				});
 
@@ -1757,9 +1667,8 @@ export async function renderBoardTui(
 				if (warning) showTransientFooter(` {yellow-fg}${warning}{/}`, 6000);
 			} catch (error) {
 				// On error, cancel the move and restore original positions
-				if (process.env.DEBUG) {
-					console.error("Move failed:", error);
-				}
+				if (error instanceof TaskCompletionConflict) showTransientFooter(blessed.helpers.escape(error.message));
+				else if (process.env.DEBUG) console.error("Move failed:", error);
 				moveOp = null;
 				renderView();
 			} finally {
@@ -1812,6 +1721,8 @@ export async function renderBoardTui(
 
 			const settleMoveWrite = beginMoveWrite();
 			try {
+				const force = await confirmCompletion([taskId], targetStatus);
+				if (force === null) return;
 				const core = await getCore();
 				const config = await core.fs.loadConfig();
 
@@ -1820,6 +1731,7 @@ export async function renderBoardTui(
 					taskId,
 					targetStatus,
 					orderedTaskIds,
+					force,
 					autoCommit: config?.autoCommit ?? false,
 				});
 
@@ -1839,9 +1751,8 @@ export async function renderBoardTui(
 				if (warning) showTransientFooter(` {yellow-fg}${warning}{/}`, 6000);
 			} catch (error) {
 				// On error, cancel the move and restore original position
-				if (process.env.DEBUG) {
-					console.error("Move failed:", error);
-				}
+				if (error instanceof TaskCompletionConflict) showTransientFooter(blessed.helpers.escape(error.message));
+				else if (process.env.DEBUG) console.error("Move failed:", error);
 				moveOp = null;
 				renderView();
 			} finally {
@@ -2040,7 +1951,7 @@ export async function renderBoardTui(
 					const choices = await switcher.loadChoices();
 					const chosen = await openSingleSelectFilterPopup({
 						screen,
-						title: "Switch Repository",
+						title: "Switch Project",
 						choices,
 						selectedValue: switcher.currentId,
 					});
@@ -2073,6 +1984,12 @@ export async function renderBoardTui(
 				}
 			});
 		}
+
+		keys.bind(["v", "V"], async () => {
+			if (isBoardLaneNavigationBlocked()) return;
+			const chosen = await runWithModalGuard(async () => openTaskFlow(screen, await getCore(), getFilteredTasks()));
+			if (chosen) await openTaskPopup(chosen);
+		});
 
 		keys.bind(["?"], async () => {
 			if (popupOpen || filterPopupOpen || modalOpen || moveOp) return;

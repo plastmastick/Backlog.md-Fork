@@ -1,22 +1,18 @@
 import type { fromMarkdown } from "mdast-util-from-markdown";
-import { toString as markdownText } from "mdast-util-to-string";
 import { type ComponentProps, type MouseEvent, useEffect, useMemo, useRef } from "react";
-import { Link, useHref, useNavigate } from "react-router-dom";
+import { Link, useHref } from "react-router-dom";
 import MarkdownPreview from "@uiw/react-markdown-preview";
-import { useAddressBarLocation } from "../contexts/AddressBarLocationContext";
+import { repeatedDocumentTitle } from "../../markdown/document-title.ts";
 import { useBrowserAccess } from "../contexts/BrowserAccessContext";
 import { useRecordLinkIndices, useTaskIdIndex } from "../contexts/TaskIdIndexContext";
 import { pageLabelOf } from "../lib/app-pages";
-import {
-	buildOpenPanelNavigation,
-	type PanelRecordKind,
-	readActivePanelRecord,
-} from "../lib/record-panel";
-import { taskRouteOf } from "../lib/task-links";
+import type { PanelRecordKind } from "../lib/record-panel";
+import { taskPageHref } from "../lib/task-links";
 import { projectPageBase } from "../lib/workspace";
 import { renderMermaidIn } from "../utils/mermaid";
 import { createTaskIdLinkPlugin, resolveTaskReference } from "../utils/task-id-links";
 import { literalHtml, markReadingHeadings } from "../utils/reading-markdown";
+import { useRecordPanelLink } from "./RecordProjects";
 import TaskLink from "./TaskLink";
 
 interface Props {
@@ -48,8 +44,8 @@ function treatHtmlAsText(this: { data(): object }): void {
 // The record title is already above the document. Keep the source intact for editing.
 function omitRepeatedHeading(title: string) {
 	return () => (tree: ReturnType<typeof fromMarkdown>) => {
-		const first = tree.children[0];
-		if (first?.type === "heading" && first.depth === 1 && markdownText(first).trim() === title.trim()) {
+		const first = repeatedDocumentTitle(tree, title);
+		if (first) {
 			// The preview's later plugins still need the heading to assign unique anchor IDs.
 			first.data = { ...first.data, hProperties: { ...first.data?.hProperties, "data-record-title": "true" } };
 		}
@@ -85,16 +81,6 @@ function openPublishedHeading(event: MouseEvent<HTMLDivElement>) {
 	document.getElementById(href.slice(1))?.scrollIntoView();
 }
 
-function isPlainLeftClick(event: MouseEvent): boolean {
-	return event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
-}
-
-function enclosingPanelScrollTop(target: EventTarget | null): number {
-	const element = target instanceof Element ? target : null;
-	const scrollBody = element?.closest<HTMLElement>("[data-panel-scroll-body]");
-	return scrollBody?.scrollTop ?? 0;
-}
-
 /**
  * A link in Markdown. Recognized task, document, and decision IDs open in the right slide-over panel
  * with a Back navigation stack on plain click, while keeping real hrefs so Cmd/Ctrl+Click opens a new tab.
@@ -105,6 +91,7 @@ function MarkdownLink({
 	"data-record-path": recordPath,
 	"data-record-kind": recordKind,
 	"data-record-id": recordId,
+	"data-record-project": recordProject,
 	...props
 }: ComponentProps<"a"> & {
 	node?: unknown;
@@ -112,33 +99,22 @@ function MarkdownLink({
 	"data-record-path"?: string;
 	"data-record-kind"?: PanelRecordKind;
 	"data-record-id"?: string;
+	"data-record-project"?: string;
 }) {
 	const index = useTaskIdIndex();
-	const { projectId, workspaceRecords } = useBrowserAccess();
-	const addressBarLocation = useAddressBarLocation();
-	const navigate = useNavigate();
+	const { canWrite, projectId, workspaceRecords } = useBrowserAccess();
+	const openPanel = useRecordPanelLink();
 	const routerRoot = useHref("/");
+	// Cross-project links leave the current router. A local panel could open a different record with the same ID.
+	if (recordProject) {
+		return canWrite && (projectId || workspaceRecords) ? <a {...props} /> : <>{props.children}</>;
+	}
 	const task = taskId ? resolveTaskReference(index, taskId) : undefined;
 	if (task) {
-		const { href: _href, onClick, ...linkProps } = props;
-		return (
-			<TaskLink
-				{...linkProps}
-				task={task}
-				onClick={(event) => {
-					onClick?.(event);
-					if (event.defaultPrevented || !isPlainLeftClick(event)) return;
-					const hasPanel = Boolean(readActivePanelRecord(addressBarLocation));
-					const onTaskPage = taskRouteOf(addressBarLocation)?.presentation === "page";
-					if (hasPanel || onTaskPage) {
-						event.preventDefault();
-						const scrollTop = enclosingPanelScrollTop(event.currentTarget);
-						const nav = buildOpenPanelNavigation(addressBarLocation, { kind: "task", id: task.id }, scrollTop);
-						navigate(nav.to, { state: nav.state, replace: nav.replace });
-					}
-				}}
-			/>
-		);
+		const { href: _href, ...linkProps } = props;
+		// The workspace's document and decision pages have no task routes: the link loads the task's own page.
+		if (workspaceRecords) return <a {...linkProps} href={taskPageHref(task, projectId, workspaceRecords)} />;
+		return <TaskLink {...linkProps} task={task} />;
 	}
 	if (recordPath) {
 		if (routerRoot === "/" && (projectId || workspaceRecords)) {
@@ -151,13 +127,7 @@ function MarkdownLink({
 				{...linkProps}
 				onClick={(event) => {
 					onClick?.(event);
-					if (event.defaultPrevented || !isPlainLeftClick(event)) return;
-					if (recordKind && recordId) {
-						event.preventDefault();
-						const scrollTop = enclosingPanelScrollTop(event.currentTarget);
-						const nav = buildOpenPanelNavigation(addressBarLocation, { kind: recordKind, id: recordId }, scrollTop);
-						navigate(nav.to, { state: nav.state, replace: nav.replace });
-					}
+					if (recordKind && recordId) openPanel(event, recordKind, recordId);
 				}}
 			/>
 		);

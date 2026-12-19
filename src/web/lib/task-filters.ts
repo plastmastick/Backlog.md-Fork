@@ -4,8 +4,7 @@
  * The query string is the only place these filters live. TasksPage reads them with readTaskFilters, changes them
  * with writeTaskFilters, and toTaskFilterOptions hands them to the shared task search (src/utils/task-search.ts)
  * that `backlog task list`, the TUI and MCP also use. Ready filters the same Core verdict as `backlog task list --ready`.
- * One difference: with several labels chosen, a task needs any one of them, as in the TUI by default, while
- * `backlog task list --labels` needs every one. A filter that is not set is not written, so a plain /tasks or
+ * Multiple labels require every label, as in `backlog task list --labels`. Unset filters are omitted, so a plain /tasks or
  * /board link shows every task.
  */
 
@@ -183,7 +182,7 @@ export function writeTaskFilters(params: URLSearchParams, changes: Partial<TaskP
 	return next;
 }
 
-/** How many of the Filter panel's filters are set. Search and Ready have their own controls. */
+/** Count the fields common to every Filter panel. Flow also puts the Ready toggle in its panel. */
 export function countActiveFilters(filters: TaskPageFilters): number {
 	return FILTER_FIELDS.filter(
 		(field) =>
@@ -210,6 +209,7 @@ export function toTaskFilterOptions(filters: TaskPageFilters, milestones: Milest
 		unassigned: filters.assignee === UNASSIGNED,
 		roles: mapRoleFilters((field) => filters[field]),
 		labels: filters.labels,
+		labelMatch: "all",
 		type: filters.type,
 		priority: filters.priority,
 		projectKey: filters.projectKey,

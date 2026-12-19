@@ -10,16 +10,19 @@ import { OpenQuestionsIcon } from "./OpenQuestionsMark";
 import { PageHeader } from "./PageHeader";
 import { ProjectMark, TaskPrefix } from "./ProjectMark";
 import StatusMark from "./StatusMark";
+import TaskFlowView from "./TaskFlowView";
 import TaskLink from "./TaskLink";
-import { Button, buttonClass, SelectPopover } from "./ui";
+import { FilterButton, TaskLayoutIcon } from "./TaskToolbar";
+import { Button, buttonClass, SegmentedControl, SelectPopover } from "./ui";
 
 interface AggregatedTaskRow {
 	project: WorkspaceProjectView;
 	task: WorkspaceOverviewTask;
-	stage: "in_progress" | "ready" | "backlog" | "completed";
+	stage: "in_progress" | "ready" | "blocked" | "completed";
 }
 
 function SuperprojectFilterToolbar({
+	flow,
 	search,
 	onSearchChange,
 	onlyReady,
@@ -31,6 +34,7 @@ function SuperprojectFilterToolbar({
 	filterOptions,
 	leafCount,
 }: {
+	flow: boolean;
 	search: string;
 	onSearchChange: (value: string) => void;
 	onlyReady: boolean;
@@ -43,20 +47,13 @@ function SuperprojectFilterToolbar({
 	leafCount: number;
 }) {
 	const { t } = useI18n();
-
-	return (
-		<div className="flex flex-wrap items-center gap-2">
-			<input
-				type="search"
-				value={search}
-				onChange={(event) => onSearchChange(event.target.value)}
-				placeholder={t("superproject.filterPlaceholder")}
-				aria-label={t("superproject.filterLabel")}
-				className="h-8 w-64 rounded-control border border-line bg-surface px-2.5 text-[13px] text-ink placeholder:text-ink-3 focus-ring"
-			/>
+	const [open, setOpen] = useState(false);
+	const toggles = (
+		<>
 			<Button
 				variant={onlyReady ? "primary" : "secondary"}
 				aria-pressed={onlyReady}
+				title={t("tasks.readyTooltip")}
 				onClick={onToggleReady}
 			>
 				{t("tasks.ready")}
@@ -71,6 +68,20 @@ function SuperprojectFilterToolbar({
 			>
 				{t("nav.waitingForYou")}
 			</Button>
+		</>
+	);
+
+	return (
+		<div className="flex flex-wrap items-center gap-2">
+			<input
+				type="search"
+				value={search}
+				onChange={(event) => onSearchChange(event.target.value)}
+				placeholder={t("superproject.filterPlaceholder")}
+				aria-label={t("superproject.filterLabel")}
+				className="h-8 w-64 rounded-control border border-line bg-surface px-2.5 text-[13px] text-ink placeholder:text-ink-3 focus-ring"
+			/>
+			{!flow && toggles}
 			<SelectPopover
 				label={t("superproject.filterBySubproject")}
 				value={projectFilter}
@@ -83,6 +94,13 @@ function SuperprojectFilterToolbar({
 				triggerClassName={buttonClass({ variant: "secondary", className: "text-ink-2" })}
 				menuClassName="min-w-52 max-w-80 max-h-64"
 			/>
+			{flow && (
+				<FilterButton panelId="workspace-task-filters" open={open}
+					count={Number(onlyReady) + Number(onlyWaiting)} onToggle={() => setOpen((value) => !value)} />
+			)}
+			{flow && open && (
+				<div id="workspace-task-filters" className="flex basis-full flex-wrap gap-2">{toggles}</div>
+			)}
 		</div>
 	);
 }
@@ -101,11 +119,11 @@ function AggregatedTaskItem({
 		<TaskLink
 			task={task}
 			overviewProject={project.id}
-			className="flex min-h-9 items-center gap-2.5 px-3.5 py-1.5 text-[13px] hover:bg-hover focus-ring"
+			className="flex min-h-9 flex-wrap items-center gap-x-2.5 gap-y-1 px-3.5 py-2.5 text-[13px] hover:bg-hover focus-ring @2xl:flex-nowrap @2xl:py-1.5"
 		>
 			<StatusMark status={task.status} statuses={project.overview?.workflow ?? []} />
-			<span className="w-20 shrink-0 truncate font-mono text-xs font-medium text-ink-3">{task.id}</span>
-			<span className="min-w-0 flex-1 truncate font-medium text-ink">{task.title}</span>
+			<span className="mr-auto max-w-36 shrink-0 truncate font-mono text-xs font-medium text-ink-3 @2xl:w-20">{task.id}</span>
+			<span className="order-last min-w-0 w-full wrap-anywhere font-medium text-ink @2xl:order-none @2xl:flex-1 @2xl:truncate">{task.title}</span>
 			{needsFeedback(task) && (
 				<span className="inline-flex items-center gap-1 rounded-chip bg-you/12 px-1.5 py-0.5 text-[11px] font-medium text-you">
 					<OpenQuestionsIcon className="size-3" />
@@ -114,11 +132,11 @@ function AggregatedTaskItem({
 			)}
 			<AcceptanceCriteriaProgress task={task} density="list" />
 			<span
-				className="inline-flex max-w-64 shrink-0 items-center gap-1.5 truncate text-xs text-ink-2"
+				className="order-last inline-flex w-full shrink-0 items-center gap-1.5 text-xs text-ink-2 @2xl:order-none @2xl:w-auto @2xl:max-w-64"
 				title={attribution}
 			>
 				<ProjectMark id={project.id} />
-				<span className="truncate">{attribution}</span>
+				<span className="min-w-0 wrap-anywhere @2xl:truncate">{attribution}</span>
 				{project.overview?.taskPrefix && <TaskPrefix prefix={project.overview.taskPrefix} />}
 			</span>
 		</TaskLink>
@@ -134,6 +152,7 @@ export default function SuperprojectTasksView({
 }) {
 	const { t } = useI18n();
 	const [search, setSearch] = useState("");
+	const [layout, setLayout] = useState<"list" | "flow">("list");
 	const [projectFilter, setProjectFilter] = useState<string>("");
 	const [onlyReady, setOnlyReady] = useState(false);
 	const [onlyWaiting, setOnlyWaiting] = useState(false);
@@ -153,7 +172,7 @@ export default function SuperprojectTasksView({
 				.filter(
 					(project) =>
 						!project.error &&
-						(project.id !== scopeId || (project.allTasks?.length ?? 0) > 0 || (project.openTasks ?? 0) > 0),
+						(project.id !== (scopeId ?? ".") || (project.allTasks?.length ?? 0) > 0 || (project.openTasks ?? 0) > 0),
 				)
 				.map((project) => ({
 					id: project.id,
@@ -184,7 +203,7 @@ export default function SuperprojectTasksView({
 						? "in_progress"
 						: task.isReady
 							? "ready"
-							: "backlog";
+							: "blocked";
 				list.push({ project, task, stage });
 			}
 		}
@@ -208,7 +227,7 @@ export default function SuperprojectTasksView({
 	const rawGroups: Array<{ key: AggregatedTaskRow["stage"]; label: string; rows: AggregatedTaskRow[] }> = [
 		{ key: "in_progress", label: t("superproject.stageInProgress"), rows: filtered.filter((r) => r.stage === "in_progress") },
 		{ key: "ready", label: t("superproject.stageReady"), rows: filtered.filter((r) => r.stage === "ready") },
-		{ key: "backlog", label: t("superproject.stageBacklog"), rows: filtered.filter((r) => r.stage === "backlog") },
+		{ key: "blocked", label: t("superproject.stageBlocked"), rows: filtered.filter((r) => r.stage === "blocked") },
 		{ key: "completed", label: t("superproject.stageCompleted"), rows: filtered.filter((r) => r.stage === "completed") },
 	];
 	const groups = rawGroups.filter((group) => group.rows.length > 0);
@@ -224,7 +243,17 @@ export default function SuperprojectTasksView({
 				count={countLabel}
 				progress={allRows.length > 0 ? { done: completedTotal, total: allRows.length } : undefined}
 			>
+				<SegmentedControl
+					label={t("tasks.layout")}
+					value={layout}
+					onChange={setLayout}
+					options={[
+						{ value: "list", label: t("tasks.list"), icon: <TaskLayoutIcon layout="list" /> },
+						{ value: "flow", label: t("tasks.flow"), icon: <TaskLayoutIcon layout="flow" /> },
+					]}
+				/>
 				<SuperprojectFilterToolbar
+					flow={layout === "flow"}
 					search={search}
 					onSearchChange={setSearch}
 					onlyReady={onlyReady}
@@ -239,13 +268,24 @@ export default function SuperprojectTasksView({
 			</PageHeader>
 
 			<div className="overview-content">
-				{groups.map((group) => (
+				{layout === "flow" ? activeProjects.map((project) => {
+					const visibleTasks = filtered.filter((row) => row.project.id === project.id && row.stage !== "completed").map((row) => row.task);
+					if (!visibleTasks.length || !project.allTasks) return null;
+					return (
+						<section key={project.id} className="flex flex-col gap-2">
+							<h2 className="section-caption">{relativeLineageLabel(project, scopeId, byId)}</h2>
+							<div className="overview-card">
+								<TaskFlowView tasks={project.allTasks} visibleTasks={visibleTasks} priorities={project.priorities} project={project.id} />
+							</div>
+						</section>
+					);
+				}) : groups.map((group) => (
 					<section key={group.key} className="flex flex-col gap-2">
 						<h2 className="section-caption flex items-center gap-2">
 							<span>{group.label}</span>
 							<span className="font-mono text-ink-3">{group.rows.length}</span>
 						</h2>
-						<div className="overview-card divide-y divide-line-soft">
+						<div className="overview-card @container divide-y divide-line-soft">
 							{group.rows.map(({ project, task }) => (
 								<AggregatedTaskItem
 									key={`${project.id}:${task.id}`}
@@ -257,7 +297,7 @@ export default function SuperprojectTasksView({
 						</div>
 					</section>
 				))}
-				{groups.length === 0 && <p className="text-sm text-ink-3">{t("superproject.noMatchingTasks")}</p>}
+				{(layout === "flow" ? filtered.every((row) => row.stage === "completed") : groups.length === 0) && <p className="text-sm text-ink-3">{t("superproject.noMatchingTasks")}</p>}
 			</div>
 		</div>
 	);

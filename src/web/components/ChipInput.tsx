@@ -157,14 +157,12 @@ const ChipInput: React.FC<ChipInputProps> = ({ value, onChange, placeholder, lab
     onChange(value.filter((_, i) => i !== index));
   };
 
-  // A quiet field, as the property values beside it: its frame shows on hover and focus. The property list names it
-  // on screen, so its own label is for screen readers only.
   return (
     <div className="w-full min-w-0">
       <label htmlFor={inputId} className="sr-only">
         {label || name}
       </label>
-      <div className={`relative property-field py-0.5 focus-within:bg-surface ${disabled ? 'cursor-not-allowed opacity-60' : ''}`}>
+      <div className={`relative flex items-center property-field py-0.5 focus-within:bg-surface ${disabled ? 'cursor-not-allowed opacity-60' : ''}`}>
         <div className="flex w-full flex-wrap items-center gap-1">
           {singleValue && value.length === 0 && (
             <span className="text-xs font-normal text-ink-3">{singleValue.emptyLabel}</span>
@@ -197,6 +195,7 @@ const ChipInput: React.FC<ChipInputProps> = ({ value, onChange, placeholder, lab
             aria-invalid={singleValue?.errorId ? true : undefined}
             aria-describedby={singleValue?.errorId}
             value={inputValue}
+            data-pending-entry
             onChange={(text) => {
               if (!singleValue && text.endsWith(',')) addValue(text.slice(0, -1));
               else setInputValue(text);

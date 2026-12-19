@@ -10,17 +10,31 @@ capture intent -> review scope -> plan -> review -> execute -> verify -> preserv
 
 ## Workflow
 
-1. `backlog init` sets up `backlog/` (or `.backlog/`) and writes the short Backlog workflow section in `AGENTS.md` (plus `CLAUDE.md` when present).
+1. `backlog init` adds instructions to `AGENTS.md` and to `CLAUDE.md` if it already exists. Backlog leaves other instruction files alone.
+   - On first use of a 1.x project, Backlog converts task categories and document tags to labels and moves finished archives to `completed/`. It then updates its section in `AGENTS.md`. Removing that section or restoring the old one runs the check again.
+   - If you used MCP, remove the old `backlog mcp` entry from your agent’s MCP settings. Ask your agent to run `backlog agent-instructions`.
 2. `backlog browser` opens the local web interface (`127.0.0.1:6420` by default) for Kanban boards, task lists, documents, decisions, milestones, statistics, and multi-repo workspace overviews (`backlog browser export <dir>` exports a read-only static site).
 3. `backlog board` (or `backlog overview`) opens the interactive 9-tab terminal UI, and `backlog statistics` summarizes flow, velocity, and bottlenecks (`--plain` for text, `--json` for scripts, `--days 30` for rolling windows, `--section summary|actions|flow|portfolio` for focused sections).
 4. `backlog search <query>` finds tasks, documents, and decisions across the project or workspace (`-a`, `-l`, `--type`, `--modified-file`; `--plain` for text in a terminal, `--json` for scripts; plain lists page 50 items by default and accept `--max-count`, `--skip`, and `--count`).
 5. Change records through the `backlog` CLI, terminal UI, or web UI rather than editing Backlog-managed Markdown files directly:
-   - `backlog task` creates, lists, views, edits, asks/answers questions, archives, restores, and deletes tasks.
+   - `backlog task` creates, lists, views, edits, archives, restores, and deletes tasks.
+   - `backlog task ask` and `backlog task answer` keep task-specific choices in the task's Questions and Answers.
    - `backlog draft` captures exploratory ideas and promotes them into tasks when ready.
-   - `backlog doc` and `backlog decision` manage project documentation and architecture decision records.
+   - `backlog doc` holds reusable guidance such as setup instructions and specifications.
+   - `backlog decision` records choices that guide future work across the project and explains why.
    - `backlog milestone` groups tasks into release or delivery milestones.
    - `backlog workspace` mounts child repositories in `backlog/config.yml` (`projects:`) so one workspace aggregates tasks, search, statistics, and boards; pass `--project <project>` to target a specific project.
-6. `backlog cleanup` archives finished tasks off the board while preserving their IDs and links, and `backlog doctor` diagnoses and repairs duplicate IDs or reports dependency defects.
+6. `backlog cleanup` moves finished tasks off the board to Completed (`backlog task list --completed`) while preserving their IDs and links, and `backlog doctor` diagnoses and repairs duplicate IDs or reports dependency defects.
+
+## Architecture with Groma
+
+Open **Architecture** in `backlog browser` to see the map. Choose **Install Groma** if Groma is missing or **Upgrade Groma** if it lacks `--no-scan`. This option lets Backlog open a saved map without scanning the project.
+
+After a manual install or upgrade, confirm that `groma web --help` lists `--no-scan`, then choose **Check again**. If the project has no map, choose **Set up architecture map**.
+
+Select an element and open **Tasks** to see related work. From a task, follow a linked element or flow back to the map. In terminal task details, press **Ctrl+G** or click **Architecture** to read saved links even without the Groma executable. **Esc** returns to the task.
+
+When Git confirms a file rename, Architecture follows the move to the current component. In the browser, opening the file shows the recorded path → current path. **Copy path** and **Open in editor** use the current file. The task keeps its original references and modified files. Search with the recorded path.
 
 ## Rules of engagement
 

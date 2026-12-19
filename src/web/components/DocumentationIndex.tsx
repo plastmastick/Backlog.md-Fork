@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useState } from "react";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
+import { indexLinkTarget, RecordProjects, useRecordProjects } from "./RecordProjects";
 import { isDraftTaskRecord } from "../../core/task-lifecycle";
 import type { Task } from "../../types";
 import { documentKey, documentSelector } from "../../utils/document-id";
@@ -115,7 +116,7 @@ function DocumentRow({
 	const labels = doc.labels ?? [];
 	const urlPath = documentUrlPath(doc);
 	const scope = doc.projectScope;
-	const crossScopeHref = scope && scope.id !== localScopeId ? `${projectPageBase(scope.id)}${urlPath}` : null;
+	const crossScopeHref = scope && scope.id !== "." && scope.id !== localScopeId ? `${projectPageBase(scope.id)}${urlPath}` : null;
 	const scopeLabel =
 		scope?.id === "." ? t("workspace.rootScope") : (scope?.projectName || scope?.treePath || scope?.id || "");
 	const ariaLabel =
@@ -247,7 +248,7 @@ function DocumentFolder({
 				</button>
 			</h3>
 			<ul id={listId} hidden={!open} className={folder.path && depth < maxFolderIndentLevels ? "pl-3" : undefined}>
-				{open ? (
+				{open || searching ? (
 					<>
 						{folder.records.map((doc) => (
 							<li key={`${doc.projectScope?.id ?? ""}:${doc.path || doc.id}`}>
@@ -294,10 +295,11 @@ export default function DocumentationIndex({
 	onRetry,
 	dateFormat,
 }: DocumentationIndexProps) {
-	const { apiClient, canWrite, projectId } = useBrowserAccess();
+	const { apiClient, canWrite, projectId, workspaceRecords } = useBrowserAccess();
 	const { t } = useI18n();
 	const location = useLocation();
 	const [params, setParams] = useSearchParams();
+	const { projects } = useRecordProjects(docs, archivedDocs, params.get("project"));
 	const showingArchived = canWrite && params.get("archived") === "true";
 	const labelTask = useBoardTaskLabeler();
 	const activeTasks = isLoading ? undefined : taskLabelSource?.activeTasks;
@@ -519,7 +521,7 @@ export default function DocumentationIndex({
 				}
 				filter={filterControls}
 				search={{ label: t("docs.searchDocs"), value: search, onChange: (value) => changeFilter("search", value) }}
-				create={canWrite ? { to: "/documentation/new", label: t("docs.newDoc") } : undefined}
+				create={canWrite ? { ...indexLinkTarget(workspaceRecords ? projectFilter : undefined, "/documentation/new"), label: t("docs.newDoc") } : undefined}
 			/>
 			<div className="@container min-h-0 flex-1 overflow-auto">
 				{effectiveError ? (
@@ -557,14 +559,15 @@ export default function DocumentationIndex({
 							<span>{t("common.labels")}</span>
 							<span>{t("common.updated")}</span>
 						</div>
-						<ul>
-							{groups.map((folder) => (
+						<RecordProjects projects={workspaceRecords && projectId && !projects.some(p => p.id === projectId) ? projects : []} records={visible}>
+						{(records, project) => <ul>
+							{(project ? buildFolderTree(records) : groups).map((folder) => (
 								<DocumentFolder
 									key={folder.path}
 									folder={folder}
-									searching={searching}
-									toggledPaths={expansion[expansionMode]}
-									onToggle={toggleFolder}
+									searching={searching || Boolean(project)}
+									toggledPaths={project ? new Set([...expansion[expansionMode]].filter(key => key.startsWith(`${project.id}\0`)).map(key => key.slice(project.id.length + 1))) : expansion[expansionMode]}
+									onToggle={project ? path => toggleFolder(`${project.id}\0${path}`) : toggleFolder}
 									taskPrefix={taskLabelSource?.prefix}
 									labelTaskId={labelTaskId}
 									indexSearch={location.search}
@@ -573,7 +576,8 @@ export default function DocumentationIndex({
 									showScopeBadge={showScopeBadge}
 								/>
 							))}
-						</ul>
+						</ul>}
+						</RecordProjects>
 					</>
 				)}
 			</div>

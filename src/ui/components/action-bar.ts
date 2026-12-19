@@ -10,6 +10,8 @@ export interface NormalizedShortcutKey {
 	shift: boolean;
 }
 
+const ARROW_NAMES: Record<string, string> = { "←": "left", "→": "right", "↑": "up", "↓": "down" };
+
 const SPECIAL_KEY_TOKENS: Record<string, NormalizedShortcutKey> = {
 	tab: { name: "tab", full: "tab", ch: "\t", shift: false },
 	"s-tab": { name: "tab", full: "S-tab", ch: "", shift: true },
@@ -28,6 +30,11 @@ const SPECIAL_KEY_TOKENS: Record<string, NormalizedShortcutKey> = {
 export function normalizeFooterKeyToken(rawToken: string): NormalizedShortcutKey | null {
 	const token = rawToken.trim();
 	if (!token) return null;
+	const arrow = ARROW_NAMES[token.replace(/^Shift\+/, "")];
+	if (arrow) {
+		const shift = token.startsWith("Shift+");
+		return { name: arrow, full: shift ? `S-${arrow}` : arrow, ch: "", shift };
+	}
 	if (token === "/" || token === "?") return { name: token, full: token, ch: token, shift: false };
 	if (token === "S-m") return SPECIAL_KEY_TOKENS["shift+m"] ?? null;
 	if (token === "H") return { name: "h", full: "S-h", ch: "H", shift: true };
@@ -50,17 +57,8 @@ export function dispatchShortcutToScreen(screen: ScreenInterface, token: string)
 		ctrl: false,
 		meta: false,
 	};
-	const target = screen.focused ?? (screen as unknown as ElementInterface);
-	if (target && typeof target.emit === "function") {
-		(target as unknown as { emit(ev: string, ...args: unknown[]): void }).emit("keypress", parsed.ch, keyPayload);
-		(target as unknown as { emit(ev: string, ...args: unknown[]): void }).emit(
-			`key ${parsed.full}`,
-			parsed.ch,
-			keyPayload,
-		);
-	}
-	screen.emit("keypress", parsed.ch, keyPayload);
-	screen.emit(`key ${parsed.full}`, parsed.ch, keyPayload);
+	// Use the same focus and key handling as a physical keypress.
+	screen.program.emit("keypress", parsed.ch, keyPayload);
 	return true;
 }
 
@@ -93,19 +91,19 @@ export interface ActionBarOptions {
 	parent: ScreenInterface | ElementInterface;
 	screen: ScreenInterface;
 	bottom?: number;
-	onLayoutChange?: (height: 1 | 2) => void;
+	onLayoutChange?: (height: number) => void;
 	onTriggerToken?: (token: string) => boolean | undefined;
 }
 
 export class ActionBar {
 	private readonly box: BoxInterface;
 	private readonly screen: ScreenInterface;
-	private readonly onLayoutChange?: (height: 1 | 2) => void;
+	private readonly onLayoutChange?: (height: number) => void;
 	private baseContent = "";
 	private transientContent: string | null = null;
 	private timer: ReturnType<typeof setTimeout> | null = null;
 	private hitZones: FooterHitZone[] = [];
-	private currentHeight: 1 | 2 = 1;
+	private currentHeight = 1;
 
 	constructor(options: ActionBarOptions) {
 		this.screen = options.screen;
@@ -131,7 +129,7 @@ export class ActionBar {
 		return this.box;
 	}
 
-	getHeight(): 1 | 2 {
+	getHeight(): number {
 		return this.currentHeight;
 	}
 
@@ -187,6 +185,7 @@ export class ActionBar {
 
 export interface InlineActionPill {
 	id: string;
+	shortcut?: string;
 	label: string;
 	active?: boolean;
 	tone?: "accent" | "danger" | "waiting" | "success" | "muted";
@@ -200,8 +199,9 @@ export interface InlineActionStrip {
 }
 
 function formatPillText(pill: InlineActionPill, theme: ReturnType<typeof getTuiTheme>): string {
+	const keyPrefix = pill.shortcut ? `[${pill.shortcut}]` : "";
 	if (pill.active) {
-		return tuiPill(` ${pill.label} `, true, theme);
+		return tuiPill(` ${keyPrefix}${pill.label} `, true, theme);
 	}
 	const toneColors: Record<NonNullable<InlineActionPill["tone"]>, string> = {
 		accent: theme.accentText,
@@ -210,8 +210,13 @@ function formatPillText(pill: InlineActionPill, theme: ReturnType<typeof getTuiT
 		success: theme.success,
 		muted: theme.muted,
 	};
-	const color = toneColors[pill.tone ?? "accent"];
-	return tuiFg(`[${pill.label}]`, color);
+	if (pill.shortcut) {
+		const keyColor = pill.tone && pill.tone !== "muted" ? toneColors[pill.tone] : theme.accentText;
+		const labelColor = pill.tone && pill.tone !== "accent" ? toneColors[pill.tone] : theme.ink;
+		return `${tuiFg(`[${pill.shortcut}]`, keyColor, { bold: true })}${tuiFg(pill.label, labelColor)}`;
+	}
+	const labelColor = pill.tone ? toneColors[pill.tone] : theme.muted;
+	return tuiFg(` ${pill.label} `, labelColor);
 }
 export function createInlineActionStrip(options: {
 	parent: ElementInterface | ScreenInterface;
@@ -238,19 +243,34 @@ export function createInlineActionStrip(options: {
 
 	let zones: Array<{ startCol: number; endCol: number; onPress: () => void }> = [];
 
-	const update = (pills: readonly InlineActionPill[], prefixText = "") => {
+	let pills = options.pills ?? [];
+	let prefixText = options.prefixText ?? "";
+	const layout = () => {
 		const theme = getTuiTheme();
 		zones = [];
 		let line = prefixText;
 		let cursor = visibleWidth(prefixText);
 
-		for (const pill of pills) {
-			if (cursor > 0) {
-				line += " ";
-				cursor += 1;
-			}
-			const rendered = formatPillText(pill, theme);
+		const renderedPills = pills.map((pill) => ({
+			pill,
+			rendered: formatPillText(pill, theme),
+		}));
+		const boxCols =
+			typeof stripBox.width === "number" && stripBox.width > 0
+				? stripBox.width
+				: typeof options.parent.width === "number" && options.parent.width > 0
+					? options.parent.width
+					: 120;
+		const pillsWidth = renderedPills.reduce((sum, item) => sum + visibleWidth(item.rendered), 0);
+		const gapCount = renderedPills.length - (cursor > 0 ? 0 : 1);
+		const gap = cursor + pillsWidth + Math.max(0, gapCount) * 2 <= boxCols ? "  " : " ";
+		for (const { pill, rendered } of renderedPills) {
 			const w = visibleWidth(rendered);
+			if (cursor && cursor + gap.length + w > boxCols) break;
+			if (cursor > 0) {
+				line += gap;
+				cursor += gap.length;
+			}
 			zones.push({ startCol: cursor, endCol: cursor + w, onPress: pill.onPress });
 			line += rendered;
 			cursor += w;
@@ -269,13 +289,16 @@ export function createInlineActionStrip(options: {
 		}
 	});
 
-	if (options.pills) {
-		update(options.pills, options.prefixText);
-	}
+	stripBox.on("resize", layout);
+	layout();
 
 	return {
 		box: stripBox,
-		update,
+		update(nextPills, nextPrefix = "") {
+			pills = nextPills;
+			prefixText = nextPrefix;
+			layout();
+		},
 		destroy: () => stripBox.destroy(),
 	};
 }

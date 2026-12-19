@@ -1,5 +1,5 @@
 import { type ReactNode, useState } from "react";
-import { useLocation } from "react-router-dom";
+import { NavLink, useLocation } from "react-router-dom";
 import { subtreeProjectsOfScope } from "../../utils/subproject-tree";
 import { useBrowserAccess } from "../contexts/BrowserAccessContext";
 import { useI18n } from "../contexts/I18nContext";
@@ -9,10 +9,43 @@ import { projectPageBase } from "../lib/workspace";
 import type { WorkspaceProjectView } from "../lib/workspace-overview";
 import { ProjectMark } from "./ProjectMark";
 
-const sharedRecordPages: Array<{ labelKey: TranslationKey; path: string; icon: string }> = [
-	{ labelKey: "nav.sharedDocs", path: "/documentation", icon: "M4 2h5l3 3v9H4z M9 2v3h3 M6 8h4 M6 10h4" },
-	{ labelKey: "nav.sharedDecisions", path: "/decisions", icon: "m8 2 6 6-6 6-6-6z M5.5 8l1.5 1.5L10.5 6" },
+const recordPages: Array<{ labelKey: TranslationKey; path: string; icon: string }> = [
+	{ labelKey: "nav.allDocs", path: "/documentation", icon: "M4 2h5l3 3v9H4z M9 2v3h3 M6 8h4 M6 10h4" },
+	{ labelKey: "nav.allDecisions", path: "/decisions", icon: "m8 2 6 6-6 6-6-6z M5.5 8l1.5 1.5L10.5 6" },
 ];
+
+/** Docs and decisions share a router only within the current workspace or superproject. */
+function WorkspaceRecordLink({
+	scopeId,
+	path,
+	title,
+	className,
+	activeClassName,
+	children,
+}: {
+	scopeId?: string;
+	path: string;
+	title?: string;
+	className: string;
+	activeClassName: string;
+	children: ReactNode;
+}) {
+	const { workspaceRecords, projectId } = useBrowserAccess();
+	if (!workspaceRecords || projectId !== scopeId) {
+		const base = scopeId ? projectPageBase(scopeId) : "/workspace";
+		return <a href={base + path} title={title} className={className}>{children}</a>;
+	}
+
+	return (
+		<NavLink
+			to={path}
+			title={title}
+			className={({ isActive }) => className + (isActive ? activeClassName : "")}
+		>
+			{children}
+		</NavLink>
+	);
+}
 
 function SuperprojectHeaderRow({
 	project,
@@ -135,6 +168,13 @@ function ScopedSuperprojectLinks({
 					{openTasks > 0 && <span className="ml-auto font-mono text-[11px] text-ink-3">{openTasks}</span>}
 				</a>
 			</li>
+			{recordPages.map(({ labelKey, path }) => (
+				<li key={path}>
+					<WorkspaceRecordLink scopeId={scopeId} path={path} className={subRow} activeClassName={activeSubRow}>
+						<span>{t(labelKey)}</span>
+					</WorkspaceRecordLink>
+				</li>
+			))}
 			{hasGroma && (
 				<li>
 					<a
@@ -155,20 +195,6 @@ function ScopedSuperprojectLinks({
 					<span>{t("nav.statistics")}</span>
 				</a>
 			</li>
-			{sharedRecordPages.map(({ labelKey, path }) => {
-				const active = workspaceRecords && pathname.startsWith(path);
-				return (
-					<li key={path}>
-						<a
-							href={`${base}${path}`}
-							aria-current={active ? "page" : undefined}
-							className={subRow + (active ? activeSubRow : "")}
-						>
-							<span>{t(labelKey)}</span>
-						</a>
-					</li>
-				);
-			})}
 		</ul>
 	);
 }
@@ -195,7 +221,7 @@ export default function WorkspaceNavigation({ collapsed, children }: WorkspaceNa
 	const row = `flex items-center gap-[9px] rounded-control px-2 text-sm text-ink-2 hover:bg-hover hover:text-ink focus-ring lg:text-[13px] ${collapsed ? "min-h-11 justify-center" : "min-h-11 lg:min-h-[30px]"}`;
 	const activeRow = " bg-surface font-medium text-ink ring-1 ring-inset ring-line";
 
-	const totalOpenTasks = sumSubtreeOpenTasks(workspace.projects);
+	const totalOpenTasks = sumSubtreeOpenTasks(workspace.projectsWithRoot);
 
 	const byId = new Map(workspace.projects.map((project) => [project.id, project]));
 	const topLevelProjects = workspace.projects.filter((project) => !project.parentId || !byId.has(project.parentId));
@@ -344,6 +370,18 @@ export default function WorkspaceNavigation({ collapsed, children }: WorkspaceNa
 				)}
 			</a>
 
+			{recordPages.map(({ labelKey, path, icon }) => {
+				const label = t(labelKey);
+				return (
+					<WorkspaceRecordLink key={path} path={path} title={label} className={row} activeClassName={activeRow}>
+						<svg aria-hidden="true" viewBox="0 0 16 16" className="size-4 shrink-0 fill-none stroke-current" strokeWidth="1.4">
+							<path d={icon} />
+						</svg>
+						<span className={collapsed ? "sr-only" : ""}>{label}</span>
+					</WorkspaceRecordLink>
+				);
+			})}
+
 			{canWrite && (
 				<a
 					href="/architecture"
@@ -383,26 +421,7 @@ export default function WorkspaceNavigation({ collapsed, children }: WorkspaceNa
 				<span className={collapsed ? "sr-only" : ""}>{t("nav.statistics")}</span>
 			</a>
 
-			{sharedRecordPages.map(({ labelKey, path, icon }) => {
-				const selected = !workspace.scopeId && workspaceRecords && pathname.startsWith(path);
-				const label = t(labelKey);
-				return (
-					<a
-						key={path}
-						href={"/workspace" + path}
-						title={label}
-						aria-current={selected ? "page" : undefined}
-						className={row + (selected ? activeRow : "")}
-					>
-						<svg aria-hidden="true" viewBox="0 0 16 16" className="size-4 shrink-0 fill-none stroke-current" strokeWidth="1.4">
-							<path d={icon} />
-						</svg>
-						<span className={collapsed ? "sr-only" : ""}>{label}</span>
-					</a>
-				);
-			})}
-
-			<h2 className={collapsed ? "sr-only" : "section-caption mb-1 mt-4 px-2"}>{t("nav.repositories")}</h2>
+			<h2 className={collapsed ? "sr-only" : "section-caption mb-1 mt-4 px-2"}>{t("nav.projects")}</h2>
 			{topLevelProjects.map((project) => renderProjectNode(project))}
 		</nav>
 	);

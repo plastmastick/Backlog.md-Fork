@@ -163,7 +163,9 @@ describe("BacklogServer cleanup endpoints", () => {
 
 		expect(result).toMatchObject({ movedCount: 0, totalCount: 1 });
 		// The browser shows this message, so it names the skipped task and the reason as `backlog cleanup` does.
-		expect(result.message).toBe("Skipped task TASK-1: its status is now To Do\nSuccessfully archived 0 of 1 tasks.");
+		expect(result.message).toBe(
+			"Skipped task TASK-1: its status is now To Do\nSuccessfully moved 0 of 1 task to Completed.",
+		);
 		expect(await core.filesystem.listArchivedTasks()).toEqual([]);
 	});
 
@@ -271,6 +273,9 @@ describe("BacklogServer cleanup endpoints", () => {
 		const archivedTasks = await fetchJson<Array<{ id: string }>>("/api/tasks?state=archived");
 		expect(completedTasks.map((t) => t.id)).toEqual(["TASK-1"]);
 		expect(archivedTasks.map((t) => t.id)).toEqual(["TASK-2"]);
+
+		expect(await fetchJson("/api/task/TASK-1")).toMatchObject({ recordState: "completed" });
+		expect(await fetchJson("/api/task/TASK-2")).toMatchObject({ recordState: "archived" });
 
 		const refusedDelete = await fetch(`http://127.0.0.1:${serverPort}/api/tasks/TASK-1/delete`, { method: "POST" });
 		expect(refusedDelete.status).toBe(400);

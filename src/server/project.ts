@@ -5,19 +5,30 @@ import {
 	Core,
 	formatCleanupResult,
 	RecordRefusedError,
+	type TaskEditResult,
 	TaskUpdateNotCommittedError,
 	UuidTaskWriteError,
 } from "../core/backlog.ts";
-import { applyBrowserConfigUpdates } from "../core/config-schema.ts";
+import { applyBrowserConfigUpdates, CRM_FIELDS, CRM_VISIBILITY } from "../core/config-schema.ts";
 import type { ContentStore } from "../core/content-store.ts";
-import { initializeProject } from "../core/init.ts";
+import { readTaskReferences } from "../core/groma-references.ts";
+import { defaultProjectName, initializeProject } from "../core/init.ts";
 import { MilestoneHandlers, MilestoneOperationError } from "../core/milestones.ts";
 import { readMutationDemotionCause } from "../core/mutation-state.ts";
-import { normalizeSearchRequest } from "../core/search-filters.ts";
-import type { SearchService } from "../core/search-service.ts";
+import {
+	findParentTask,
+	parentNotFoundMessage,
+	parseSearchQuery,
+	parseSearchTypes,
+	parseTaskListQuery,
+	readTaskList,
+	runSearchQuery,
+} from "../core/project-list-queries.ts";
 import { parseStatisticsWindowParam } from "../core/statistics.ts";
 import { loadSingleProjectStatistics } from "../core/statistics-loader.ts";
+import { TaskCompletionConflict } from "../core/task-completion.ts";
 import { loadTaskDetail } from "../core/task-detail.ts";
+import { TaskAssignmentConflict } from "../core/task-fields.ts";
 import {
 	normalizeTaskCreatePayload,
 	normalizeTaskUpdatePayload,
@@ -26,8 +37,9 @@ import {
 } from "../core/task-lifecycle.ts";
 import { UuidPublicationError, UuidTaskPublisher } from "../core/uuid-task-publication.ts";
 import { readWorkspaceProjectCounts, readWorkspaceProjectData } from "../core/workspace.ts";
+import { WorkspaceWatch } from "../core/workspace-watch.ts";
 import { isConfigValueError, isCreateLockError, isTaskLockError, ProjectFileError } from "../file-system/operations.ts";
-import { watchProjectRecords } from "../file-system/watch-project-records.ts";
+import { backgroundRefresh } from "../git/refresh.ts";
 import type { BacklogConfig, Task } from "../types/index.ts";
 import { isParticipantLogin, isParticipantRole } from "../utils/board-metadata.ts";
 import type { BrowserLoadingState } from "../utils/browser-loading-state.ts";
@@ -35,21 +47,19 @@ import { isUsableConfig } from "../utils/config-watcher.ts";
 import { isAmbiguousIdError } from "../utils/entity-id.ts";
 import { resolveMilestoneInputForStorage } from "../utils/milestone-storage.ts";
 import { getTaskPrefixError } from "../utils/prefix-config.ts";
-import { formatValidPriorityValues, resolvePriorityValue } from "../utils/priority-config.ts";
 import { calculateStageDurations, type StageDurationSnapshot } from "../utils/stage-durations.ts";
-import { formatValidStatuses, getCanonicalStatuses, getValidStatuses } from "../utils/status.ts";
+import { getValidStatuses } from "../utils/status.ts";
 import { canonicalTaskId, isValidTaskId } from "../utils/task-id.ts";
 import { isAmbiguousTaskIdError, LOCAL_TASK_LOOKUP_HINT, taskNotFoundMessage } from "../utils/task-path.ts";
 import { TaskChangedError } from "../utils/task-revision.ts";
 import { InvalidTaskRoleError, TASK_ROLE_FIELDS } from "../utils/task-roles.ts";
+import { projectPageBase } from "../web/lib/workspace.ts";
 import { type BoardSyncResult, BoardSyncWorker } from "./board-sync.ts";
 import { openInEditor, projectFileErrorResponse, readMovedState } from "./record-responses.ts";
 import { BrowserRecords } from "./record-routes.ts";
 import { browserReleaseRoutes } from "./release-routes.ts";
+import { duplicateGroupRows, statisticsWithTaskRows, taskRow } from "./task-rows.ts";
 
-// Regex pattern to match any prefix (letters followed by dash)
-const PREFIX_PATTERN = /^[a-zA-Z]+-/i;
-const DEFAULT_PREFIX = "task-";
 /**
  * Lookups stay local on every surface, but the CLI's hint ends by telling the reader to open
  * 'backlog browser' - nonsensical once the rejected save already happened there. Same fact,
@@ -66,23 +76,19 @@ function withTaskRoles<T extends Task>(task: T): T {
 	return { ...task, ...Object.fromEntries(TASK_ROLE_FIELDS.map(({ field }) => [field, task[field] ?? null])) };
 }
 
-function collectDelimitedSearchParams(url: URL, names: string[]): string[] {
-	const values = names.flatMap((name) => url.searchParams.getAll(name));
-	return values
-		.flatMap((value) => value.split(","))
-		.map((value) => value.trim())
-		.filter((value) => value.length > 0);
+/** HTTP spellings only. Core parses the values and checks the project configuration. */
+function completionConflict(error: TaskCompletionConflict): Response {
+	return Response.json({ error: error.prompt, code: "UNCHECKED_CRITERIA" }, { status: 409 });
 }
 
-/**
- * Ensure an ID has a prefix. If it already has one, return as-is.
- * Otherwise, add the default "task-" prefix.
- */
-function ensurePrefix(id: string): string {
-	if (PREFIX_PATTERN.test(id)) {
-		return id;
-	}
-	return `${DEFAULT_PREFIX}${id}`;
+function listOptions(params: URLSearchParams) {
+	const entries = (...names: string[]) => names.flatMap((name) => params.getAll(name)).filter(Boolean);
+	return {
+		status: entries("status"),
+		excludeStatus: entries("excludeStatus", "exclude-status", "excludeStatuses", "exclude-statuses"),
+		priority: entries("priority"),
+		labels: entries("label", "labels"),
+	};
 }
 
 function parseOptionalBoolean(value: unknown): boolean | undefined {
@@ -122,7 +128,6 @@ export class BrowserProject {
 	private readonly overviewSockets = new Set<ServerWebSocket<ProjectSocketData>>();
 	private stopOverviewWatcher?: () => void;
 	private contentStore: ContentStore | null = null;
-	private searchService: SearchService | null = null;
 	private servicesReadyPromise: Promise<void> | null = null;
 	private servicesInitialized = false;
 	private browserLoadingState: BrowserLoadingState = { type: "loading", message: null };
@@ -134,12 +139,15 @@ export class BrowserProject {
 	constructor(
 		projectPath: string,
 		readonly id?: string,
+		private readonly overviewWatch = new WorkspaceWatch(),
+		workspaceRoot?: string,
+		mountedProject?: (id: string) => Core | undefined,
 	) {
-		this.core = new Core(projectPath, { enableWatchers: true });
+		this.core = new Core(projectPath, { enableWatchers: !id, workspaceRoot, mountedProject });
 		this.uuidPublisher = new UuidTaskPublisher(this.core.filesystem.rootDir);
 		this.boardSync = new BoardSyncWorker(this.core.filesystem.rootDir);
 		if (id) this.core.filesystem.pinBacklogDirectory();
-		this.basePath = id ? `/projects/${id}` : "";
+		this.basePath = id ? projectPageBase(id) : "";
 	}
 
 	private async resolveMilestoneInput(milestone: string): Promise<string> {
@@ -169,7 +177,7 @@ export class BrowserProject {
 	}
 
 	private async initializeServices(): Promise<void> {
-		const store = await this.core.getContentStore((message) => {
+		const store = await this.core.openLiveSession((message) => {
 			this.publishBrowserLoadingState({ type: "loading", message });
 		});
 		this.contentStore = store;
@@ -197,8 +205,6 @@ export class BrowserProject {
 			});
 		}
 
-		const search = await this.core.getSearchService();
-		this.searchService = search;
 		this.servicesInitialized = true;
 	}
 
@@ -208,14 +214,6 @@ export class BrowserProject {
 			throw new Error("Content store not initialized");
 		}
 		return this.contentStore;
-	}
-
-	private async getSearchServiceInstance(): Promise<SearchService> {
-		await this.ensureServicesReady();
-		if (!this.searchService) {
-			throw new Error("Search service not initialized");
-		}
-		return this.searchService;
 	}
 
 	private broadcastDataUpdated(scope: "tasks" | "milestones" = "tasks") {
@@ -258,8 +256,8 @@ export class BrowserProject {
 		if (ws.data.overview) {
 			this.overviewSockets.add(ws);
 			try {
-				this.stopOverviewWatcher ??= watchProjectRecords(
-					this.core.filesystem,
+				this.stopOverviewWatcher ??= this.overviewWatch.watch(
+					this.core,
 					(change) => this.broadcast(change === "config" ? "config-updated" : "tasks-updated", this.overviewSockets),
 					(error) => this.overviewWatchFailed(error),
 				);
@@ -302,16 +300,24 @@ export class BrowserProject {
 	async overview(req: Request): Promise<Response> {
 		try {
 			const query = new URL(req.url).searchParams;
-			if (query.get("records") !== "true") {
-				return Response.json(await readWorkspaceProjectCounts(this.core, query.get("draftCount") === "true"));
-			}
-			const data = await readWorkspaceProjectData(this.core);
-			return Response.json({ ...data, config: this.browserConfig(data.config) });
+			const overview = await backgroundRefresh.run(true, async () => {
+				if (query.get("records") !== "true")
+					return readWorkspaceProjectCounts(this.core, query.get("draftCount") === "true");
+				const data = await readWorkspaceProjectData(this.core);
+				return {
+					...data,
+					config: this.browserConfig(data.config),
+					tasks: data.tasks.map(taskRow),
+					drafts: data.drafts.map(taskRow),
+				};
+			});
+			return Response.json(overview);
 		} catch (error) {
 			return Response.json({ error: error instanceof Error ? error.message : String(error) }, { status: 500 });
 		}
 	}
 
+	/** A route that answers with several tasks or drafts sends each through `taskRow` (src/server/task-rows.ts). */
 	routes() {
 		return {
 			...(this.id === undefined ? browserReleaseRoutes(this.core) : {}),
@@ -466,7 +472,6 @@ export class BrowserProject {
 
 		this.core.disposeSearchService();
 		this.core.disposeContentStore();
-		this.searchService = null;
 		this.contentStore = null;
 		this.servicesReadyPromise = null;
 		this.servicesInitialized = false;
@@ -478,8 +483,7 @@ export class BrowserProject {
 	private async handleReadProjectFile(req: Request): Promise<Response> {
 		const path = new URL(req.url).searchParams.get("path") ?? "";
 		try {
-			const content = await this.core.readProjectFileText(path);
-			return Response.json({ path, content });
+			return Response.json(await this.core.readProjectFile(path));
 		} catch (error) {
 			if (error instanceof ProjectFileError) return projectFileErrorResponse(error);
 			console.error("Error reading project file:", error);
@@ -496,166 +500,70 @@ export class BrowserProject {
 	private async handleListTasks(req: Request): Promise<Response> {
 		let refreshCrossBranch = this.servicesInitialized;
 		await this.ensureServicesReady();
-		const url = new URL(req.url);
-		const status = url.searchParams.get("status") || undefined;
-		const assignee = url.searchParams.get("assignee") || undefined;
-		const parent = url.searchParams.get("parent") || undefined;
-		const priorityParam = url.searchParams.get("priority") || undefined;
-		const stateParam = url.searchParams.get("state");
-		if (stateParam && stateParam !== "active" && stateParam !== "completed" && stateParam !== "archived") {
+		const params = new URL(req.url).searchParams;
+		const state = params.get("state");
+		if (state && !["active", "completed", "archived"].includes(state)) {
 			return Response.json(
 				{ error: "Invalid state filter. Valid values are: active, completed, archived" },
 				{ status: 400 },
 			);
 		}
-		const state = (stateParam as "active" | "completed" | "archived" | null) ?? "active";
-		// The browser reads the cross-branch corpus the server already keeps in the content store, so
-		// the default must not fall back to re-reading the working copy on every list request.
-		const crossBranch = url.searchParams.get("crossBranch") !== "false";
-		const excludeStatusParams = collectDelimitedSearchParams(url, [
-			"excludeStatus",
-			"exclude-status",
-			"excludeStatuses",
-			"exclude-statuses",
-		]);
-		const labelParams = [...url.searchParams.getAll("label"), ...url.searchParams.getAll("labels")];
-		const labelsCsv = url.searchParams.get("labels");
-		if (labelsCsv) {
-			labelParams.push(...labelsCsv.split(","));
-		}
-		const labels = labelParams.map((label) => label.trim()).filter((label) => label.length > 0);
-
-		const config = await this.core.filesystem.loadConfig();
-		let priority: string | undefined;
-		if (priorityParam) {
-			const normalizedPriority = resolvePriorityValue(priorityParam, config);
-			if (!normalizedPriority) {
-				return Response.json(
-					{ error: `Invalid priority filter. Valid values are: ${formatValidPriorityValues(config)}` },
-					{ status: 400 },
-				);
-			}
-			priority = normalizedPriority;
-		}
-
-		let excludeStatus: string[] | undefined;
-		if (excludeStatusParams.length > 0) {
-			const { values, invalid, validStatuses } = await getCanonicalStatuses(excludeStatusParams, this.core);
-			if (invalid.length > 0) {
-				return Response.json(
-					{
-						error: `Invalid excludeStatus filter: ${invalid.join(", ")}. Valid statuses are: ${formatValidStatuses(validStatuses)}`,
-					},
-					{ status: 400 },
-				);
-			}
-			excludeStatus = values.length > 0 ? values : undefined;
-		}
-
-		// Resolve parent task ID if provided
-		let parentTaskId: string | undefined;
-		if (parent) {
-			let parentTask: Task | null;
-			try {
-				parentTask = await this.core.getTask(parent, { refreshCrossBranch });
+		try {
+			const query = await parseTaskListQuery(this.core, {
+				...listOptions(params),
+				assignee: params.get("assignee") ?? undefined,
+				parent: params.get("parent") ?? undefined,
+				milestone: params.get("milestone") ?? undefined,
+				type: params.getAll("type"),
+				search: params.get("search") ?? undefined,
+				completed: state === "completed",
+				archived: state === "archived",
+			});
+			let parentId: string | undefined;
+			if (query.parent) {
+				try {
+					parentId = await findParentTask(this.core, query.parent, refreshCrossBranch);
+				} catch (error) {
+					if (error instanceof RecordRefusedError) return Response.json({ error: error.message }, { status: 409 });
+					throw error;
+				}
+				if (!parentId) return Response.json({ error: parentNotFoundMessage(query.parent) }, { status: 404 });
 				refreshCrossBranch = false;
-				if (!parentTask) {
-					parentTask = await this.core.getTask(ensurePrefix(parent), { refreshCrossBranch: false });
-				}
-			} catch (error) {
-				if (isAmbiguousTaskIdError(error)) {
-					return Response.json({ error: error.message }, { status: 409 });
-				}
-				throw error;
 			}
-			if (!parentTask) {
-				const normalizedParent = ensurePrefix(parent);
-				return Response.json({ error: `Parent task ${normalizedParent} not found` }, { status: 404 });
-			}
-			parentTaskId = parentTask.id;
+			const tasks = await readTaskList(this.core, query, parentId, {
+				includeCrossBranch: params.get("crossBranch") !== "false",
+				refreshCrossBranch,
+			});
+			return Response.json(tasks.map(taskRow));
+		} catch (error) {
+			if (error instanceof RecordRefusedError) return Response.json({ error: error.message }, { status: 400 });
+			throw error;
 		}
-
-		// Use Core.queryTasks which handles all filtering and cross-branch logic
-		const tasks = await this.core.queryTasks({
-			filters: {
-				status,
-				excludeStatus,
-				assignee,
-				priority,
-				parentTaskId,
-				labels: labels.length > 0 ? labels : undefined,
-			},
-			state,
-			includeCrossBranch: crossBranch,
-			refreshCrossBranch,
-		});
-
-		return Response.json(tasks.map(withTaskRoles));
 	}
 
 	private async handleSearch(req: Request): Promise<Response> {
 		try {
-			const url = new URL(req.url);
-			const query = url.searchParams.get("query") ?? undefined;
-			const limitParam = url.searchParams.get("limit");
-			const typeParams = [...url.searchParams.getAll("type"), ...url.searchParams.getAll("types")];
-			const statusParams = url.searchParams.getAll("status");
-			const excludeStatusParams = collectDelimitedSearchParams(url, [
-				"excludeStatus",
-				"exclude-status",
-				"excludeStatuses",
-				"exclude-statuses",
-			]);
-			const priorityParamsRaw = url.searchParams.getAll("priority");
-			const assigneeParamsRaw = [...url.searchParams.getAll("assignee"), ...url.searchParams.getAll("assignees")];
-			const labelParamsRaw = [...url.searchParams.getAll("label"), ...url.searchParams.getAll("labels")];
-			const modifiedFileParamsRaw = [
-				...url.searchParams.getAll("modifiedFile"),
-				...url.searchParams.getAll("modifiedFiles"),
-			];
-			const assigneesCsv = url.searchParams.get("assignees");
-			if (assigneesCsv) {
-				assigneeParamsRaw.push(...assigneesCsv.split(","));
-			}
-			const labelsCsv = url.searchParams.get("labels");
-			if (labelsCsv) {
-				labelParamsRaw.push(...labelsCsv.split(","));
-			}
-			const modifiedFilesCsv = url.searchParams.get("modifiedFiles");
-			if (modifiedFilesCsv) {
-				modifiedFileParamsRaw.push(...modifiedFilesCsv.split(","));
-			}
-
-			const needsConfig = excludeStatusParams.length > 0 || priorityParamsRaw.length > 0;
-			const config = needsConfig ? await this.core.filesystem.loadConfig() : null;
-			const normalized = normalizeSearchRequest(
-				{
-					query,
-					limitRaw: limitParam,
-					typesRaw: typeParams,
-					status: statusParams,
-					excludeStatus: excludeStatusParams,
-					priority: priorityParamsRaw,
-					assignee: assigneeParamsRaw,
-					labels: labelParamsRaw,
-					modifiedFiles: modifiedFileParamsRaw,
-					includeReadiness: url.searchParams.get("includeReadiness") === "true",
-				},
-				config,
+			const params = new URL(req.url).searchParams;
+			const options = {
+				...listOptions(params),
+				type: [...params.getAll("type"), ...params.getAll("types")],
+				taskType: params.getAll("taskType"),
+				assignee: [...params.getAll("assignee"), ...params.getAll("assignees")],
+				modifiedFile: [...params.getAll("modifiedFile"), ...params.getAll("modifiedFiles")],
+				limit: params.get("limit") || undefined,
+			};
+			const types = parseSearchTypes(options);
+			if (!types.length) return Response.json({ error: "type must be task, document, or decision" }, { status: 400 });
+			const query = await parseSearchQuery(this.core, options, types);
+			const results = await runSearchQuery(this.core, params.get("query") ?? undefined, query, {
+				includeReadiness: params.get("includeReadiness") === "true",
+				refreshCrossBranch: true,
+			});
+			return Response.json(
+				results.map((result) => (result.type === "task" ? { ...result, task: taskRow(result.task) } : result)),
 			);
-			if (!normalized.ok) {
-				return Response.json({ error: normalized.error }, { status: 400 });
-			}
-
-			const servicesWereReady = this.servicesInitialized;
-			const searchService = await this.getSearchServiceInstance();
-			if (servicesWereReady && (!normalized.request.types || normalized.request.types.includes("task"))) {
-				await this.core.refreshTasksForTaskRead();
-			}
-
-			const results = searchService.search(normalized.request);
-			return Response.json(results);
 		} catch (error) {
+			if (error instanceof RecordRefusedError) return Response.json({ error: error.message }, { status: 400 });
 			console.error("Error performing search:", error);
 			return Response.json({ error: "Search failed" }, { status: 500 });
 		}
@@ -664,7 +572,8 @@ export class BrowserProject {
 	private async readParticipantLogins(): Promise<string[]> {
 		let source: string;
 		try {
-			source = await this.core.readProjectFileText(join(this.core.filesystem.backlogDir, "participants.json"));
+			source = (await this.core.readProjectFile(join(this.core.filesystem.backlogDirName, "participants.json")))
+				.content;
 		} catch (error) {
 			if (error instanceof ProjectFileError && error.reason === "missing") return [];
 			throw error;
@@ -870,6 +779,7 @@ export class BrowserProject {
 			const { task: createdTask } = await this.core.createTaskFromInput(createInput);
 			return Response.json(withTaskRoles(createdTask), { status: 201 });
 		} catch (error) {
+			if (error instanceof TaskCompletionConflict) return completionConflict(error);
 			if (error instanceof InvalidTaskRoleError) {
 				return invalid(error.message, { field: error.field });
 			}
@@ -910,18 +820,23 @@ export class BrowserProject {
 	}
 
 	/**
-	 * One task, as a detail read returns it: the record plus the relationships derived at read time,
-	 * so the browser gets the dependency graph in the same response that opens the task.
+	 * One task as the browser shows it: the record plus what is derived from it, such as the dependency graph, the
+	 * record state and the kind of each reference. A read and a save both answer with it, so a saved task keeps
+	 * those fields. Without `isDraft`, the Draft status says whether the task is a draft.
 	 */
+	private async taskDetail(task: Task, isDraft?: boolean) {
+		await this.ensureServicesReady();
+		const [detail, resolvedReferences] = await Promise.all([
+			loadTaskDetail(this.core, task, { includeCrossBranch: true, isDraft }),
+			readTaskReferences(this.core.filesystem, task.references ?? []),
+		]);
+		return { ...detail, recordState: this.core.taskRecordState(task), resolvedReferences };
+	}
+
 	private async handleGetTask(taskId: string): Promise<Response> {
 		const resolved = await this.resolveDetailTask(taskId);
 		if (resolved instanceof Response) return resolved;
-		await this.ensureServicesReady();
-		const detail = await loadTaskDetail(this.core, resolved.task, {
-			includeCrossBranch: true,
-			isDraft: resolved.isDraft,
-		});
-		return Response.json(withTaskRoles(detail));
+		return Response.json(withTaskRoles(await this.taskDetail(resolved.task, resolved.isDraft)));
 	}
 
 	private async handleUpdateTask(req: Request, taskId: string): Promise<Response> {
@@ -935,13 +850,15 @@ export class BrowserProject {
 			updateInput.milestone = await this.resolveMilestoneInput(updateInput.milestone);
 		}
 
+		let result: TaskEditResult;
 		try {
-			// editTaskOrDraft keeps a draft a draft, or promotes it when a real status is requested.
-			const updatedTask = (await this.core.checkSharedDraft(taskId))
-				? (await this.core.editTaskOrDraft(taskId, updateInput)).task
-				: await this.core.updateTaskFromInput(taskId, updateInput);
-			return Response.json(withTaskRoles(updatedTask));
+			await this.core.checkSharedDraft(taskId);
+			result = await this.core.editTaskOrDraft(taskId, updateInput, undefined, { includeCrossBranch: false });
 		} catch (error) {
+			if (error instanceof TaskCompletionConflict) return completionConflict(error);
+			if (error instanceof TaskAssignmentConflict) {
+				return Response.json({ error: error.prompt, code: "TASK_ASSIGNED", revision: error.revision }, { status: 409 });
+			}
 			if (error instanceof TaskUpdateNotCommittedError) {
 				return Response.json({
 					...withTaskRoles(error.task),
@@ -973,6 +890,14 @@ export class BrowserProject {
 			const conflict = isAmbiguousIdError(error) || isAmbiguousTaskIdError(error) || isTaskLockError(error);
 			return Response.json({ error: message }, { status: conflict ? 409 : 400 });
 		}
+		// Built after the save, so a failed read is never reported as a rejected change. Every saved draft has the
+		// Draft status: a draft edit keeps it, promotion replaces it and demotion sets it.
+		const { task, ...report } = result;
+		if (report.newId) this.broadcastDataUpdated();
+		return Response.json({
+			...withTaskRoles(await this.taskDetail(task)),
+			...(report.newId ? { linkChanges: report } : {}),
+		});
 	}
 
 	private async handleArchiveTask(taskId: string): Promise<Response> {
@@ -1044,21 +969,21 @@ export class BrowserProject {
 	private async handleDeleteTask(taskId: string, req: Request, draftOnly = false): Promise<Response> {
 		try {
 			if (draftOnly || (await this.core.checkSharedDraft(taskId))) {
-				const deleted = await this.core.deleteDraft(taskId);
-				if (!deleted) {
+				const { success, cleanedRecordIds, notCleaned } = await this.core.deleteDraft(taskId);
+				if (!success) {
 					return Response.json({ error: taskNotFoundMessage(taskId) }, { status: 404 });
 				}
 				this.broadcastDataUpdated();
-				return Response.json({ success: true, cleanedTaskIds: [] });
+				return Response.json({ success: true, cleanedRecordIds, notCleaned });
 			}
 
 			const force = new URL(req.url).searchParams.get("force") === "true";
-			const { success, cleanedTaskIds } = await this.core.deleteTask(taskId, undefined, { force });
+			const { success, cleanedRecordIds, notCleaned } = await this.core.deleteTask(taskId, undefined, { force });
 			if (!success) {
 				return Response.json({ error: taskNotFoundMessage(taskId) }, { status: 404 });
 			}
 			this.broadcastDataUpdated();
-			return Response.json({ success: true, cleanedTaskIds });
+			return Response.json({ success: true, cleanedRecordIds, notCleaned });
 		} catch (error) {
 			if (error instanceof RecordRefusedError) {
 				return Response.json({ error: error.message }, { status: 400 });
@@ -1089,13 +1014,14 @@ export class BrowserProject {
 			if (await this.core.checkSharedDraft(taskId)) {
 				return Response.json({ error: `Task ${taskId} is already a draft` }, { status: 400 });
 			}
-			const { success, cleanedTaskIds } = await this.core.demoteTask(taskId);
-			if (!success) {
+			const demotion = await this.core.demoteTask(taskId);
+			if (!demotion) {
 				return Response.json({ error: taskNotFoundMessage(taskId) }, { status: 404 });
 			}
 
 			this.broadcastDataUpdated();
-			return Response.json({ success: true, cleanedTaskIds });
+			const { task: _draft, ...report } = demotion;
+			return Response.json({ success: true, ...report });
 		} catch (error) {
 			const message = error instanceof Error ? error.message : "Failed to demote task";
 			const conflict = isAmbiguousIdError(error) || isCreateLockError(error) || isTaskLockError(error);
@@ -1155,7 +1081,11 @@ export class BrowserProject {
 	}
 
 	private browserConfig(config: BacklogConfig): BacklogConfig {
-		if (this.id === undefined) return config;
+		if (this.id === undefined) {
+			const effective = { ...config };
+			for (const field of CRM_FIELDS) effective[field] = config[field] !== false;
+			return effective;
+		}
 		const { participantRoles: _participantRoles, ...projectConfig } = config;
 		return projectConfig;
 	}
@@ -1171,7 +1101,7 @@ export class BrowserProject {
 				throw error;
 			});
 			if (!config) {
-				return Response.json({ error: "Configuration not found" }, { status: 404 });
+				return Response.json({ error: "Configuration not found" }, { status: 500 });
 			}
 			return Response.json(this.browserConfig(config));
 		} catch (error) {
@@ -1204,10 +1134,16 @@ export class BrowserProject {
 			if (this.id !== undefined && "participantRole" in input) {
 				return Response.json({ error: "Participant roles are only available on a standalone board" }, { status: 404 });
 			}
+			if (Object.keys(input).some((key) => Object.hasOwn(CRM_VISIBILITY, key))) {
+				return Response.json({ error: "Use camelCase configuration fields" }, { status: 400 });
+			}
+			if (this.id !== undefined && CRM_FIELDS.some((field) => Object.hasOwn(input, field))) {
+				return Response.json({ error: "CRM visibility is only editable on a standalone board" }, { status: 403 });
+			}
 			const filesystem = this.core.filesystem;
 			const { configFilePath, backlogDir } = filesystem;
 			const currentConfig = await filesystem.loadConfig({ useCache: false, validate: isUsableConfig });
-			if (!currentConfig) return Response.json({ error: "Configuration not found" }, { status: 404 });
+			if (!currentConfig) return Response.json({ error: "Configuration not found" }, { status: 500 });
 			const save = (config: BacklogConfig) => filesystem.saveConfig(config, { configFilePath, backlogDir });
 			if ("participantRole" in input) {
 				const update: unknown = input.participantRole;
@@ -1244,6 +1180,9 @@ export class BrowserProject {
 			return Response.json(this.browserConfig(applied.next));
 		} catch (error) {
 			console.error("Error updating config:", error);
+			if (error instanceof Error && "code" in error && ["EACCES", "EPERM", "EROFS"].includes(String(error.code))) {
+				return Response.json({ error: "Configuration is read-only" }, { status: 403 });
+			}
 			return Response.json({ error: "Failed to update configuration" }, { status: 500 });
 		}
 	}
@@ -1255,7 +1194,7 @@ export class BrowserProject {
 			const drafts = archived
 				? await this.core.filesystem.listArchivedDrafts()
 				: await this.core.filesystem.listDrafts();
-			return Response.json(drafts);
+			return Response.json(drafts.map(taskRow));
 		} catch (error) {
 			console.error("Error listing drafts:", error);
 			return Response.json([]);
@@ -1273,12 +1212,19 @@ export class BrowserProject {
 		const normalized = normalizeTaskUpdatePayload(payload);
 		if (!normalized.ok) return Response.json({ error: normalized.error }, { status: 400 });
 		try {
-			const success = await this.core.promoteDraft(draftId, undefined, normalized.input.projectKey);
-			if (!success) {
+			const force = new URL(req.url).searchParams.get("force") === "true" || normalized.input.force === true;
+			const promoted = await this.core.promoteDraft(draftId, undefined, {
+				force,
+				projectKey: normalized.input.projectKey,
+			});
+			if (!promoted) {
 				return Response.json({ error: "Draft not found" }, { status: 404 });
 			}
-			return Response.json({ success: true });
+			this.broadcastDataUpdated();
+			const { task: _task, ...report } = promoted;
+			return Response.json({ success: true, ...report });
 		} catch (error) {
+			if (error instanceof TaskCompletionConflict) return completionConflict(error);
 			if (error instanceof TaskProjectError) {
 				return Response.json({ error: error.message, field: "projectKey" }, { status: 400 });
 			}
@@ -1477,10 +1423,16 @@ export class BrowserProject {
 
 	private async handleDeleteMilestone(milestoneId: string): Promise<Response> {
 		try {
-			const result = await new MilestoneHandlers(this.core).deleteMilestone({ name: milestoneId });
+			const { milestone, message, cleanedRecordIds, notCleaned } = await new MilestoneHandlers(
+				this.core,
+			).deleteMilestone({
+				name: milestoneId,
+			});
 			this.broadcastDataUpdated("milestones");
-			return Response.json({ success: true, milestone: result.milestone, message: result.message });
+			return Response.json({ success: true, milestone, message, cleanedRecordIds, notCleaned });
 		} catch (error) {
+			// The milestone is gone even though a later step failed, so clients must reload.
+			if (readMovedState(error, "deleteState")) this.broadcastDataUpdated("milestones");
 			return this.milestoneMutationErrorResponse(error, "Error deleting milestone");
 		}
 	}
@@ -1508,6 +1460,7 @@ export class BrowserProject {
 			const { updatedTask, changedTasks, failures, commitWarning, lockWarning } = await this.core.reorderTask({
 				taskId,
 				targetStatus,
+				force: body.force === true,
 				orderedTaskIds,
 				targetMilestone,
 				commitMessage: `Reorder tasks in ${targetStatus}`,
@@ -1515,13 +1468,14 @@ export class BrowserProject {
 
 			return Response.json({
 				success: failures.length === 0 && !lockWarning,
-				task: updatedTask,
-				changedTasks,
+				task: taskRow(updatedTask),
+				changedTasks: changedTasks.map(taskRow),
 				...(failures.length > 0 && { failures }),
 				...(commitWarning && { commitWarning: formatErrorForWeb(commitWarning) }),
 				...(lockWarning && { lockWarning }),
 			});
 		} catch (error) {
+			if (error instanceof TaskCompletionConflict) return completionConflict(error);
 			const message = error instanceof Error ? error.message : "Failed to reorder task";
 			if (isAmbiguousTaskIdError(error) || isTaskLockError(error)) {
 				return Response.json({ error: message }, { status: 409 });
@@ -1558,19 +1512,22 @@ export class BrowserProject {
 			const { movedTasks, changedTasks, failures, commitWarning, lockWarning } = await this.core.moveTasksToStatus({
 				taskIds,
 				targetStatus,
+				confirmWholeBatch: true,
+				force: body.force === true,
 				targetMilestone,
 				commitMessage: `Move ${taskIds.length} tasks to ${targetStatus}`,
 			});
 
 			return Response.json({
 				success: failures.length === 0 && !lockWarning,
-				tasks: movedTasks,
-				changedTasks,
+				tasks: movedTasks.map(taskRow),
+				changedTasks: changedTasks.map(taskRow),
 				failures,
 				...(commitWarning && { commitWarning: formatErrorForWeb(commitWarning) }),
 				...(lockWarning && { lockWarning }),
 			});
 		} catch (error) {
+			if (error instanceof TaskCompletionConflict) return completionConflict(error);
 			const message = error instanceof Error ? error.message : "Failed to move tasks";
 			if (isTaskLockError(error)) return Response.json({ error: message }, { status: 409 });
 			const isValidationError = message.includes("required");
@@ -1584,7 +1541,8 @@ export class BrowserProject {
 	private async handleGetDuplicateTasks(): Promise<Response> {
 		try {
 			await this.ensureServicesReady();
-			return Response.json(await this.core.previewProjectDuplicateIdRepair());
+			const plan = await this.core.previewProjectDuplicateIdRepair();
+			return Response.json({ ...plan, groups: duplicateGroupRows(plan.groups) });
 		} catch (error) {
 			return Response.json({ error: String(error) }, { status: 500 });
 		}
@@ -1601,7 +1559,7 @@ export class BrowserProject {
 			if ((result.remainingContentGroups?.length ?? 0) === 0 && result.changes.some((change) => Boolean(change.kind))) {
 				this.broadcastDataUpdated();
 			}
-			return Response.json(result);
+			return Response.json({ ...result, remainingGroups: duplicateGroupRows(result.remainingGroups) });
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
 			const status = message.includes("changed after the preview") ? 409 : 400;
@@ -1732,7 +1690,7 @@ export class BrowserProject {
 				currentConfig,
 			});
 
-			return Response.json(statistics);
+			return Response.json(statisticsWithTaskRows(statistics));
 		} catch (error) {
 			console.error("Error getting statistics:", error);
 			return Response.json({ error: "Failed to get statistics" }, { status: 500 });
@@ -1745,6 +1703,7 @@ export class BrowserProject {
 			const backlogResolution = this.core.filesystem.resolveBacklogDirectoryInfo();
 			return Response.json({
 				initialized: !!config,
+				defaultProjectName: defaultProjectName(this.core.filesystem.rootDir, config),
 				projectPath: this.core.filesystem.rootDir,
 				backlogDirectory: backlogResolution.backlogDir,
 				backlogDirectorySource: backlogResolution.source,
@@ -1755,6 +1714,7 @@ export class BrowserProject {
 			console.error("Error getting status:", error);
 			return Response.json({
 				initialized: false,
+				defaultProjectName: defaultProjectName(this.core.filesystem.rootDir),
 				projectPath: this.core.filesystem.rootDir,
 				backlogDirectory: null,
 				backlogDirectorySource: null,

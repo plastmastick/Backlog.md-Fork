@@ -6,6 +6,7 @@ import { PassThrough } from "node:stream";
 import { box, stripBlessedTags } from "neo-neo-bblessed";
 import { Core } from "../core/backlog.ts";
 import { computeProjectStatistics, computeWorkspaceStatistics } from "../core/statistics.ts";
+import type { Task } from "../types/index.ts";
 import { runBacklogTuiShell } from "../ui/app-shell.ts";
 import { mountStatisticsTab, renderStatisticsTui } from "../ui/statistics-tui.ts";
 import { setTuiColorMode } from "../ui/theme.ts";
@@ -110,6 +111,42 @@ function assertZeroInternalRenderingJargon(text: string): void {
 	expect(lower).not.toContain("bblessed");
 	expect(lower).not.toContain("oklch");
 	expect(lower).not.toContain("sgr");
+}
+
+/**
+ * One unblocker in each state, ranked T-1, T-7, T-5, T-2: T-1 is ready, T-7 waits on an answer, T-5 is in progress
+ * (in the given status) and T-2 is blocked, with twelve leaves that make its counts two digits wide. Long titles and
+ * a long milestone name compete with the count and state for the row's width.
+ */
+function unblockerQueueSnapshot(inProgressStatus = "In Progress") {
+	const task = (id: string, title: string, dependencies: string[] = [], extra: Partial<Task> = {}): Task => ({
+		id,
+		title,
+		status: "To Do",
+		assignee: [],
+		labels: [],
+		dependencies,
+		createdDate: "2026-12-01",
+		...extra,
+	});
+	const longMilestone = "release-2027-winter-launch-readiness";
+	return computeProjectStatistics({
+		projectName: "Unblockers",
+		statuses: ["To Do", inProgressStatus, "Done"],
+		tasks: [
+			task("T-1", "Prepare the shared release pipeline"),
+			task("T-2", "Migrate the billing schema", ["T-1"]),
+			...Array.from({ length: 12 }, (_, index) =>
+				task(`T-${20 + index}`, `Backfill invoices, part ${index + 1}`, ["T-2"], { milestone: longMilestone }),
+			),
+			task("T-5", "Rewrite the importer", ["T-1"], { status: inProgressStatus }),
+			task("T-6", "Remove the old importer", ["T-5", "T-2"]),
+			task("T-7", "Choose the archive format", [], {
+				questions: [{ index: 1, body: "Which format?", createdDate: "2026-12-02" }],
+			}),
+			task("T-8", "Archive old invoices", ["T-7"], { milestone: longMilestone }),
+		],
+	});
 }
 
 describe("Statistics 2.0 TUI dashboard, analytical sub-tabs, and cross-tab drill-downs", () => {
@@ -230,8 +267,10 @@ describe("Statistics 2.0 TUI dashboard, analytical sub-tabs, and cross-tab drill
 		expect(workloadText).toContain("src/ui/statistics-tui.ts");
 		assertZeroInternalRenderingJargon(workloadText);
 
-		// Click [30d] window pill directly in sub-header row 0
-		harness.clickNeedle("[30d]", 0);
+		// Sub-header row 0 shows [W] key badge once and unbracketed window pills (14d / 30d / 90d / All)
+		expect(harness.getLine(0)).toContain("[W]");
+		expect(harness.getLine(0)).not.toContain("[30d]");
+		harness.clickNeedle(" 30d ", 0);
 		await Bun.sleep(20);
 		expect(reloadedWindows).toEqual([30]);
 		harness.input.write("1");
@@ -410,6 +449,61 @@ describe("Statistics 2.0 TUI dashboard, analytical sub-tabs, and cross-tab drill
 		expect(await tuiPromise).toBe("quit");
 	});
 
+	/** Renders the Bottlenecks chart at 96 columns, the narrowest full layout, and checks every unblocker row. */
+	async function expectWholeUnblockerRowsAt96Columns(inProgressStatus: string, shownStatus: string) {
+		const harness = makeHeadlessScreen(96, 40);
+		const tuiPromise = renderStatisticsTui(unblockerQueueSnapshot(inProgressStatus), {
+			screenFactory: () => harness.screen,
+		});
+		harness.input.write("2");
+		harness.screen.render();
+
+		const lines = harness.getLines();
+		// A row starts with the whole ID, then a space or the ellipsis of a shortened title.
+		const chartRow = (id: string) => lines.findIndex((line) => new RegExp(`^│${id}[ …]`).test(line));
+		const rowIndexes = ["T-1", "T-7", "T-5", "T-2"].map(chartRow);
+		expect(rowIndexes.every((row) => row > 0)).toBe(true);
+		expect([...rowIndexes].sort((a, b) => a - b)).toEqual(rowIndexes);
+		const [ready, waiting, started, blocked] = rowIndexes.map((row) => lines[row] ?? "");
+		expect(ready).toContain("+1 ready · Ready now");
+		expect(waiting).toContain("+1 ready · Waiting on answer");
+		expect(started).toContain(shownStatus);
+		expect(blocked).toContain("+12 ready · Blocked");
+		for (const row of [ready, waiting, started]) expect(row).not.toContain("Blocked");
+
+		harness.input.write("q");
+		expect(await tuiPromise).toBe("quit");
+	}
+
+	it("shows each unblocker's whole ID, ready count and state in core order at 96 columns", async () => {
+		await expectWholeUnblockerRowsAt96Columns("In Progress", "In Progress");
+	});
+
+	it("shortens only a long custom in-progress status at 96 columns, keeping IDs, counts and other states whole", async () => {
+		await expectWholeUnblockerRowsAt96Columns(
+			"Waiting on customer feedback from legal",
+			"Waiting on customer feedback",
+		);
+	});
+
+	it("names Blocked only on the blocked unblocker row in the compact 80x24 layout", async () => {
+		const harness = makeHeadlessScreen(80, 24);
+		const tuiPromise = renderStatisticsTui(unblockerQueueSnapshot(), { screenFactory: () => harness.screen });
+		harness.input.write("2");
+		harness.screen.render();
+
+		const unblockerRows = harness.getLines().filter((line) => line.includes("UNBLOCK"));
+		const rowFor = (id: string) => unblockerRows.find((line) => line.includes(` ${id} `)) ?? "";
+		expect(rowFor("T-2")).toContain("Blocked +12/13");
+		for (const id of ["T-1", "T-7", "T-5"]) {
+			expect(rowFor(id)).toContain("ready /");
+			expect(rowFor(id)).not.toContain("Blocked");
+		}
+
+		harness.input.write("q");
+		expect(await tuiPromise).toBe("quit");
+	});
+
 	it("renders compact 80x24 layout cleanly and adapts across dark, light, ansi, and NO_COLOR terminal themes", async () => {
 		const compactSnapshot = computeProjectStatistics({
 			projectName: "Compact 80x24",
@@ -455,7 +549,7 @@ describe("Statistics 2.0 TUI dashboard, analytical sub-tabs, and cross-tab drill
 			const h = makeHeadlessScreen(80, 24);
 			const p = renderStatisticsTui(compactSnapshot, { screenFactory: () => h.screen });
 			const txt = collectScreenText(h.screen);
-			expect(txt).toContain("1:Pulse");
+			expect(txt).toContain("[1]Pulse");
 			expect(txt).toContain("Selected Period (All)");
 			assertZeroInternalRenderingJargon(txt);
 			h.input.write("q");
@@ -473,8 +567,8 @@ describe("Statistics 2.0 TUI dashboard, analytical sub-tabs, and cross-tab drill
 		});
 
 		const pulse80 = collectScreenText(screen);
-		expect(pulse80).toContain("1:Pulse");
-		expect(pulse80).toContain("2:Blockers");
+		expect(pulse80).toContain("[1]Pulse");
+		expect(pulse80).toContain("[2]Blockers");
 		expect(pulse80).toContain("Selected Period (All)");
 
 		// Tab 3 shows raw Doc/Decision counts
@@ -487,6 +581,87 @@ describe("Statistics 2.0 TUI dashboard, analytical sub-tabs, and cross-tab drill
 		expect(selectedIds).toEqual(["TUI-10"]);
 
 		input.write("q");
+		expect(await tuiPromise).toBe("quit");
+	});
+
+	it("draws status bars on one scale and keys Throughput with the period totals in both layouts", async () => {
+		const task = (id: string, status: string, createdDate: string, updatedDate?: string): Task => ({
+			id,
+			title: `Task ${id}`,
+			status,
+			assignee: [],
+			labels: [],
+			dependencies: [],
+			createdDate,
+			...(updatedDate ? { updatedDate } : {}),
+		});
+		// Five created and one completed in the period, none in the current week (from Monday 2026-12-07).
+		const snapshot = computeProjectStatistics({
+			projectName: "Pulse Scale",
+			referenceDate: new Date("2026-12-08T12:00:00Z"),
+			statuses: ["To Do", "In Progress", "Review", "Done"],
+			tasks: [
+				task("T-1", "To Do", "2026-11-25"),
+				task("T-2", "To Do", "2026-11-26"),
+				task("T-3", "To Do", "2026-12-01"),
+				task("T-4", "In Progress", "2026-12-01"),
+				task("T-5", "Done", "2026-12-02", "2026-12-03"),
+			],
+		});
+		expect(snapshot.trends.createdInWindow).toBe(5);
+		expect(snapshot.trends.completedInWindow).toBe(1);
+
+		const renderPulse = async (cols: number, rows: number) => {
+			const harness = makeHeadlessScreen(cols, rows);
+			const tuiPromise = renderStatisticsTui(snapshot, { screenFactory: () => harness.screen });
+			harness.screen.render();
+			const lines = harness.getLines();
+			harness.input.write("q");
+			expect(await tuiPromise).toBe("quit");
+			return lines;
+		};
+
+		const wide = await renderPulse(148, 40);
+		// Filled cells of a status row in Workflow Status Breakdown; the empty track is "░".
+		const barLength = (status: string): number => {
+			const row = wide.map((line) => line.match(new RegExp(`│${status} +([█▉▊▋▌▍▎▏░]+) \\d+│`))).find(Boolean);
+			expect(row).toBeTruthy();
+			return (row?.[1] ?? "").replaceAll("░", "").length;
+		};
+		expect(barLength("To Do")).toBeGreaterThan(barLength("In Progress"));
+		expect(barLength("In Progress")).toBeGreaterThan(0);
+		expect(barLength("In Progress")).toBe(barLength("Done"));
+		expect(barLength("Review")).toBe(0);
+
+		// The key reads like the Flow line, +created / -completed, and names the period.
+		for (const lines of [wide, await renderPulse(80, 24)]) {
+			expect(lines.find((line) => line.includes("━ Created"))).toContain("━ Created 5   ━ Completed 1   (All)");
+		}
+	});
+
+	it("names one active collision pair in the singular on the Workload tab", async () => {
+		const snapshot = computeProjectStatistics({
+			projectName: "One Pair",
+			referenceDate: new Date("2026-12-08T12:00:00Z"),
+			tasks: ["C-1", "C-2"].map((id) => ({
+				id,
+				title: `Parser work ${id}`,
+				status: "In Progress",
+				assignee: [],
+				labels: [],
+				dependencies: [],
+				modifiedFiles: ["src/parser.ts"],
+				createdDate: "2026-12-07",
+				updatedDate: "2026-12-08",
+			})),
+		});
+		const harness = makeHeadlessScreen();
+		const tuiPromise = renderStatisticsTui(snapshot, { screenFactory: () => harness.screen });
+		harness.input.write("4");
+		expect(collectScreenText(harness.screen)).toContain(
+			"Codebase Hotspots & File Collisions (1 active pair · 0 predicted)",
+		);
+		harness.input.write("q");
 		expect(await tuiPromise).toBe("quit");
 	});
 
@@ -605,7 +780,7 @@ describe("Statistics 2.0 TUI dashboard, analytical sub-tabs, and cross-tab drill
 		}
 	});
 
-	it("jumps end-to-end from embedded AppShell [8 Statistics] pills and rows into filtered [3 Tasks], [5 Drafts], and [7 Decisions]", async () => {
+	it("jumps end-to-end from embedded AppShell [8]Statistics pills and rows into filtered [3]Tasks, [5]Drafts, and [7]Decisions", async () => {
 		const testDir = await mkdtemp(join(tmpdir(), "tui-stats-shell-"));
 		const core = new Core(testDir);
 		await initializeFilesystemTestProject(core, "Shell Drilldown");
@@ -641,7 +816,7 @@ describe("Statistics 2.0 TUI dashboard, analytical sub-tabs, and cross-tab drill
 				decisions: [decision],
 			});
 
-			const harness = makeHeadlessScreen(148, 38);
+			const harness = makeHeadlessScreen(152, 38);
 			const waitFor = async (pred: () => boolean) => {
 				const deadline = Date.now() + 2000;
 				while (Date.now() < deadline) {
@@ -663,27 +838,26 @@ describe("Statistics 2.0 TUI dashboard, analytical sub-tabs, and cross-tab drill
 			try {
 				await waitFor(
 					() =>
-						harness.getLine(0).includes("[8 Statistics]") && collectScreenText(harness.screen).includes("Ready Now: 1"),
+						harness.getLine(0).includes("[8]Statistics") && collectScreenText(harness.screen).includes("Ready Now: 1"),
 				);
 
-				// Click [Ready Now: 1] -> jumps to [3 Tasks] filtered to Ready (shows readyTask, hides blockedTask)
+				// Click Ready Now: 1 -> jumps to [3]Tasks filtered to Ready (shows readyTask, hides blockedTask)
 				harness.clickNeedle("Ready Now: 1");
 				await waitFor(
 					() =>
-						harness.getLine(0).includes("[3 Tasks]") &&
+						harness.getLine(0).includes("[3]Tasks") &&
 						collectScreenText(harness.screen).includes("Tasks (1)") &&
 						collectScreenText(harness.screen).includes(readyTask.task.id),
 				);
 				expect(collectScreenText(harness.screen)).not.toContain(`○ To Do ${blockedTask.task.id}`);
 
-				// Press 8 -> back to Statistics -> click [Drafts to Triage: 1] -> jumps to [5 Drafts]
+				// Press 8 -> back to Statistics -> click Drafts to Triage: 1 -> jumps to [5]Drafts
 				harness.input.write("8");
-				await waitFor(() => harness.getLine(0).includes("[8 Statistics]"));
 				await waitFor(() => collectScreenText(harness.screen).includes("Drafts to Triage: 1"));
 				harness.clickNeedle("Drafts to Triage: 1");
 				await waitFor(
 					() =>
-						harness.getLine(0).includes("[5 Drafts]") &&
+						harness.getLine(0).includes("[5]Drafts") &&
 						collectScreenText(harness.screen).includes("Draft idea from stats"),
 				);
 

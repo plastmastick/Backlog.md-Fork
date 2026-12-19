@@ -1,10 +1,11 @@
 import { type Ref, useEffect, useState } from "react";
-import { Link } from "react-router-dom";
 import { useBrowserAccess } from "../contexts/BrowserAccessContext";
 import { type TranslateFn, useI18n } from "../contexts/I18nContext";
 import type { TranslationKey } from "../i18n";
+import type { ProjectRecordScope } from "../lib/api";
 import { createRecordUrlPath } from "../utils/urlHelpers";
 import PropertySelect from "./PropertySelect";
+import { RecordIndexLink, RecordLink } from "./RecordProjects";
 
 const standardStatuses = new Map<string, { label: string; labelKey: TranslationKey; badge: string }>([
 	["proposed", { label: "Proposed", labelKey: "decisions.statusProposed", badge: "border-you/30 bg-you-bg text-you" }],
@@ -193,14 +194,31 @@ export function DecisionStatusMark({ status }: { status: string }) {
 }
 
 /** The identity-only URL works for archived replacements that are no longer in the log. */
-export function ReplacementDecisionLink({ id, indexSearch }: { id: string; indexSearch?: string }) {
+export function ReplacementDecisionLink({
+	id,
+	indexSearch,
+	project,
+}: {
+	id: string;
+	indexSearch?: string;
+	project?: ProjectRecordScope;
+}) {
+	const className = "relative font-mono text-xs text-ink-2 underline-offset-2 hover:underline focus-ring";
+	if (!project) {
+		return (
+			<RecordLink base="/decisions" record={{ id, title: "" }} indexSearch={indexSearch} className={className}>
+				{id}
+			</RecordLink>
+		);
+	}
 	return (
-		<Link
-			className="relative font-mono text-xs text-ink-2 underline-offset-2 hover:underline focus-ring"
-			to={createRecordUrlPath("/decisions", { id, title: "" })}
-			state={{ indexSearch }}
+		<RecordIndexLink
+			project={project}
+			className={className}
+			path={createRecordUrlPath("/decisions", { id, title: "" })}
+			indexSearch={indexSearch}
 		>
 			{id}
-		</Link>
+		</RecordIndexLink>
 	);
 }

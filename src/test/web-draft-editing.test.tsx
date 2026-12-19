@@ -6,11 +6,13 @@ import { MemoryRouter, useLocation } from "react-router-dom";
 import type { TaskDetail } from "../core/task-detail.ts";
 import { toTaskDetail } from "../core/task-detail.ts";
 import type { BoardProject, Task } from "../types/index.ts";
+import type { VacatedIdCleanupReport } from "../utils/task-links.ts";
 import DraftsList from "../web/components/DraftsList.tsx";
 import TaskDetails from "../web/components/TaskDetails.tsx";
 import { ProjectProvider } from "../web/contexts/ProjectContext.tsx";
 import { TaskIdIndexProvider } from "../web/contexts/TaskIdIndexContext.tsx";
 import { ThemeProvider } from "../web/contexts/ThemeContext.tsx";
+import type { ReportDependencyCleanup } from "../web/hooks/useDependencyCleanupNotice.tsx";
 import { taskRouteOf } from "../web/lib/task-links.ts";
 import { comboboxValue, findCombobox, readComboboxChoices } from "./react-dom-input.ts";
 
@@ -81,8 +83,9 @@ function LocationProbe() {
 
 async function renderDrafts({
 	onNewDraft = () => {},
+	onDependencyCleanup = () => {},
 	boardProjects,
-}: { onNewDraft?: () => void; boardProjects?: BoardProject[] } = {}): Promise<HTMLElement> {
+}: { onNewDraft?: () => void; boardProjects?: BoardProject[]; onDependencyCleanup?: ReportDependencyCleanup } = {}): Promise<HTMLElement> {
 	const container = setupDom();
 	activeRoot = createRoot(container);
 	await act(async () => {
@@ -93,7 +96,7 @@ async function renderDrafts({
 					<ProjectProvider config={boardProjects ? {
 						projectName: "Sample board", statuses: STATUSES, labels: [], dateFormat: "yyyy-mm-dd", boardProjects,
 					} : null}>
-						<DraftsList onNewDraft={onNewDraft} statuses={STATUSES} />
+						<DraftsList onNewDraft={onNewDraft} statuses={STATUSES} onDependencyCleanup={onDependencyCleanup} />
 					</ProjectProvider>
 				</ThemeProvider>
 			</MemoryRouter>,
@@ -190,11 +193,12 @@ describe("Web drafts list", () => {
 					answerPromotion = resolve;
 				});
 				drafts = drafts.filter((item) => item.id !== "DRAFT-2");
-				return Response.json({ success: true });
+				return Response.json({ success: true, newId: "TASK-3", cleanedRecordIds: ["TASK-1"], notCleaned: [] });
 			}
 			return Response.json(drafts);
 		}) as unknown as typeof globalThis.fetch;
-		const container = await renderDrafts();
+		const cleanups: Array<{ id: string; report: VacatedIdCleanupReport }> = [];
+		const container = await renderDrafts({ onDependencyCleanup: (id, report) => cleanups.push({ id, report }) });
 
 		// Screen readers hear the label, then the ID of the draft it promotes.
 		await click(buttonNamed(draftRow(container, "DRAFT-2"), "Promote to task DRAFT-2"));
@@ -208,6 +212,7 @@ describe("Web drafts list", () => {
 
 		expect(container.textContent).not.toContain("Second draft");
 		expect(container.textContent).toContain("First draft");
+		expect(cleanups).toEqual([{ id: "DRAFT-2", report: expect.objectContaining({ newId: "TASK-3", cleanedRecordIds: ["TASK-1"] }) }]);
 		// The promoted row was the last, so keyboard focus moves to the row before it.
 		expect(document.activeElement).toBe(buttonNamed(draftRow(container, "DRAFT-1"), "Promote to task DRAFT-1") ?? null);
 	});
@@ -324,12 +329,13 @@ describe("Web drafts list", () => {
 			}
 			if (url === "/api/drafts/DRAFT-3/delete" && init?.method === "POST") {
 				archivedDrafts = archivedDrafts.filter((item) => item.id !== "DRAFT-3");
-				return Response.json({ success: true });
+				return Response.json({ success: true, cleanedRecordIds: ["TASK-1"], notCleaned: [] });
 			}
 			return Response.json([]);
 		}) as unknown as typeof globalThis.fetch;
+		const cleanups: Array<{ id: string; report: VacatedIdCleanupReport }> = [];
 
-		const container = await renderDrafts();
+		const container = await renderDrafts({ onDependencyCleanup: (id, report) => cleanups.push({ id, report }) });
 		window.confirm = () => true;
 		expect(container.textContent).toContain("Active draft");
 
@@ -345,6 +351,8 @@ describe("Web drafts list", () => {
 
 		expect(calls).toContain("POST /api/drafts/DRAFT-2/restore");
 		expect(calls).toContain("POST /api/drafts/DRAFT-3/delete");
+		// The page hands the delete's cleanup report to the app's notice, which names the changed records.
+		expect(cleanups).toEqual([{ id: "DRAFT-3", report: expect.objectContaining({ cleanedRecordIds: ["TASK-1"] }) }]);
 	});
 });
 
@@ -405,6 +413,41 @@ describe("Task view status field", () => {
 		expect(disabled).toBe(false);
 	});
 
+	it.each(["completed", "archived"] as const)("uses the %s state for the notice, warning and delete request", async (recordState) => {
+		const requests: string[] = [];
+		globalThis.fetch = (async (input: RequestInfo | URL) => {
+			if (String(input).includes("/delete")) requests.push(String(input));
+			return Response.json({ success: true, cleanedRecordIds: [], notCleaned: [] });
+		}) as unknown as typeof globalThis.fetch;
+
+		const completed = recordState === "completed";
+		const task: Task = {
+			...draft("TASK-6", "Return receipts"),
+			status: "Done",
+			source: "archived",
+			// A checkout may itself live under a directory called completed.
+			filePath: `/work/completed/library/backlog/${completed ? "completed" : "archive/tasks"}/task-6.md`,
+		};
+		const detail = { ...toTaskDetail(task, { tasks: [], archivedTasks: [task], statuses: STATUSES }), recordState };
+		const page = await renderPage(detail);
+		const remove = buttonNamed(page, "Delete");
+		expect(page.textContent?.toLowerCase()).toContain(recordState);
+		expect(buttonNamed(page, "Restore")).toBeDefined();
+		let prompt = "";
+		window.confirm = (message) => {
+			prompt = String(message);
+			return false;
+		};
+		await click(remove);
+		expect(prompt.toLowerCase()).toContain(recordState);
+		expect(prompt).toContain(task.title);
+		expect(requests).toEqual([]);
+
+		window.confirm = () => true;
+		await click(remove);
+		expect(requests).toEqual([`/api/tasks/TASK-6/delete${completed ? "?force=true" : ""}`]);
+	});
+
 	it("renders Restore and Delete for archived tasks and renders resolvedQuestions without N+1 decision fetches", async () => {
 		const decisionFetches: string[] = [];
 		globalThis.fetch = (async (input: RequestInfo | URL) => {
@@ -412,7 +455,7 @@ describe("Task view status field", () => {
 			if (url.includes("/api/decisions")) {
 				decisionFetches.push(url);
 			}
-			return Response.json({ success: true, cleanedTaskIds: [] });
+			return Response.json({ success: true, cleanedRecordIds: [], notCleaned: [] });
 		}) as unknown as typeof globalThis.fetch;
 
 		const baseTask: Task = {

@@ -1,7 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
 import { type AcceptanceCriterion } from "../../types";
-import { normalizeAcceptanceCriterionText } from "../../utils/acceptance-criteria.ts";
+import { normalizeChecklistText } from "../../utils/acceptance-criteria.ts";
 import { useI18n } from "../contexts/I18nContext";
+import { Button, INPUT_FIELD } from "./ui";
+
+const ITEM_FIELD = `${INPUT_FIELD} min-h-8 min-w-0 flex-1 resize-none overflow-hidden py-1 leading-5`;
 
 interface Props {
   criteria: AcceptanceCriterion[];
@@ -9,7 +12,7 @@ interface Props {
   label?: string;
   preserveIndices?: boolean;
   disableToggle?: boolean;
-  singleLine?: boolean;
+  definition?: boolean;
 }
 
 const AcceptanceCriteriaEditor: React.FC<Props> = ({
@@ -18,7 +21,7 @@ const AcceptanceCriteriaEditor: React.FC<Props> = ({
   label,
   preserveIndices = false,
   disableToggle = false,
-  singleLine = true,
+  definition = false,
 }) => {
   const { t } = useI18n();
   const resolvedLabel = label ?? t("taskDetails.acceptanceCriteriaTitle");
@@ -60,19 +63,12 @@ const AcceptanceCriteriaEditor: React.FC<Props> = ({
 
   const validateText = (text: string) => {
     try {
-      if (singleLine) normalizeAcceptanceCriterionText(text);
+      normalizeChecklistText(text, definition ? "Definition of Done items" : "Acceptance criteria");
       setError(null);
       return true;
     } catch (error) {
       setError((error as Error).message);
       return false;
-    }
-  };
-
-  const handleKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (singleLine && event.key === "Enter" && !event.nativeEvent.isComposing) {
-      event.preventDefault();
-      validateText(event.currentTarget.value + "\n");
     }
   };
 
@@ -108,6 +104,24 @@ const AcceptanceCriteriaEditor: React.FC<Props> = ({
     onChange(updated);
   };
 
+  // Let the input method handle Enter while it is composing text.
+  const isEnterInOneLineList = (event: React.KeyboardEvent<HTMLTextAreaElement>) =>
+    event.key === "Enter" && !event.nativeEvent.isComposing;
+
+  // Enter in an existing criterion would split it, so it shows the one-line rule's message instead.
+  const showOneLineMessageOnEnter = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (!isEnterInOneLineList(event)) return;
+    event.preventDefault();
+    validateText(event.currentTarget.value + "\n");
+  };
+
+  // Enter in the new criterion field adds it like the Add button; an empty field adds nothing.
+  const addCriterionOnEnter = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (!isEnterInOneLineList(event)) return;
+    event.preventDefault();
+    handleAdd();
+  };
+
   return (
     // The section around the editor shows its name; `label` names each field for screen readers.
     <div className="space-y-2">
@@ -128,10 +142,10 @@ const AcceptanceCriteriaEditor: React.FC<Props> = ({
               aria-label={t("taskDetails.checklistItem", { label: resolvedLabel, index: c.index })}
               value={c.text}
               onChange={(e) => handleTextChange(c.index, e.target.value)}
-              onKeyDown={handleKeyDown}
+              onKeyDown={showOneLineMessageOnEnter}
               onPaste={handlePaste}
               onInput={(e) => autoResize(e.currentTarget)}
-              className="min-w-0 flex-1 resize-none overflow-hidden rounded-control border border-line bg-surface px-2 py-1 text-sm leading-5 text-ink placeholder:text-ink-3 focus-ring"
+              className={ITEM_FIELD}
             />
             <button
               type="button"
@@ -142,28 +156,23 @@ const AcceptanceCriteriaEditor: React.FC<Props> = ({
             </button>
           </li>
         ))}
-        <li className="flex items-center gap-2">
+        <li className="flex items-start gap-2">
           <textarea
             ref={newRef}
             rows={1}
             aria-label={t("taskDetails.newChecklistItem", { label: resolvedLabel })}
             value={newCriterion}
+            data-pending-entry
             onChange={(e) => {
               if (validateText(e.target.value)) setNewCriterion(e.target.value);
             }}
-            onKeyDown={handleKeyDown}
+            onKeyDown={addCriterionOnEnter}
             onPaste={handlePaste}
             onInput={(e) => autoResize(e.currentTarget)}
             placeholder={t("taskDetails.newCriterion")}
-            className="min-w-0 flex-1 resize-none overflow-hidden rounded-control border border-line bg-surface px-2 py-1 text-sm leading-5 text-ink placeholder:text-ink-3 focus-ring"
+            className={ITEM_FIELD}
           />
-          <button
-            type="button"
-            onClick={handleAdd}
-            className="shrink-0 rounded-control border border-line bg-surface px-2.5 py-1 text-sm font-medium text-ink transition-colors duration-200 hover:bg-hover focus-ring"
-          >
-            {t("common.add")}
-          </button>
+          <Button onClick={handleAdd}>{t("common.add")}</Button>
         </li>
       </ul>
       {error && <p role="alert" className="text-sm text-blocked">{error}</p>}

@@ -7,7 +7,7 @@ import { setImmediate } from "node:timers/promises";
 import type { Core } from "../core/backlog.ts";
 import { findLocalDuplicateTaskIds } from "../core/duplicate-task-repair.ts";
 import type { LabelMatchMode, Milestone, Task, TaskCreateInput } from "../types/index.ts";
-import { formatDuplicateTaskIdSummary } from "../utils/duplicate-detection.ts";
+import { formatBranchTaskIdWarning, formatDuplicateTaskIdSummary } from "../utils/duplicate-detection.ts";
 import { hasAnyPrefix } from "../utils/prefix-config.ts";
 import type { TaskWatcherCallbacks } from "../utils/task-watcher.ts";
 import type { FilterPopupChoice } from "./components/filter-popup.ts";
@@ -218,7 +218,7 @@ export async function loadTasksForUnifiedView(
 		(async (
 			updateProgress: (message: string) => void,
 		): Promise<{ tasks: Task[]; statuses: string[]; readinessTasks?: Task[] }> => {
-			const tasks = await core.loadTasks(updateProgress);
+			const tasks = (await core.getContentStore(updateProgress)).getTasks();
 			const config = await core.filesystem.loadConfig();
 			return {
 				tasks,
@@ -245,8 +245,11 @@ export async function loadTasksForUnifiedView(
 }
 
 export async function getDuplicateTaskStartupWarning(core: Core): Promise<string | undefined> {
-	const groups = await findLocalDuplicateTaskIds(core);
-	return groups.length > 0 ? formatDuplicateTaskIdSummary(groups) : undefined;
+	const snapshot = await core.readTaskSnapshot({ refreshCrossBranch: false });
+	const groups = await findLocalDuplicateTaskIds(core, snapshot);
+	return groups.length > 0
+		? formatDuplicateTaskIdSummary(groups)
+		: formatBranchTaskIdWarning(snapshot.identityIndex?.getContestedIds());
 }
 
 export function getEmptyUnifiedViewMessage(initialView: ViewType, parentTaskId?: string): string | null {
@@ -310,11 +313,7 @@ export async function runUnifiedView(options: UnifiedViewOptions): Promise<strin
 		startWithDetailFocus: options.initialView === "task-detail",
 		startWithSearchFocus: Boolean(!options.selectedTask && options.filter?.searchQuery !== undefined),
 		tasks: baseTasks,
-		tasksLoader: async () => ({
-			tasks: baseTasks,
-			statuses: loaded.statuses,
-			readinessTasks: loaded.readinessTasks,
-		}),
+		tasksLoader: options.tasksLoader,
 		loadingScreenFactory: async () => null,
 		filter: options.filter,
 		milestoneMode: options.milestoneMode,

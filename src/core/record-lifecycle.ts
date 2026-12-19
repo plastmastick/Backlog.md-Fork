@@ -26,7 +26,7 @@ export function resolveDecisionCapabilities(
 	const rejectedStatus = findConfiguredStatus(statuses, "rejected");
 	const supersededStatus = findConfiguredStatus(statuses, "superseded");
 
-	if (readOnly) {
+	if (readOnly || decision.recordSource) {
 		return {
 			canEdit: false,
 			canAccept: false,
@@ -74,7 +74,7 @@ export function resolveDecisionCapabilities(
 }
 
 export function resolveDocumentCapabilities(document: Document, readOnly = false): DocumentCapabilities {
-	if (readOnly) {
+	if (readOnly || document.recordSource) {
 		return {
 			canEdit: false,
 			canEditMetadata: false,
@@ -126,15 +126,20 @@ export function assertNoDecisionSupersessionCycle(
 		throw new RecordRefusedError("A decision cannot supersede itself.");
 	}
 
-	const byKey = new Map<string, Decision>();
+	const byKey = new Map<string, Decision | null>();
 	for (const item of allDecisions) {
 		const key = decisionIdKey(item.id);
-		if (key && !byKey.has(key)) byKey.set(key, item);
+		if (key) byKey.set(key, byKey.has(key) ? null : item);
 	}
+	const successor = (key: string) => {
+		const decision = byKey.get(key);
+		if (decision === null) throw new RecordRefusedError(`Cannot verify replacement links because ${key} is ambiguous.`);
+		return decision?.supersededBy;
+	};
 
 	const chain = [sourceKey, replacementKey];
 	const visited = new Set<string>([sourceKey, replacementKey]);
-	let cursor = byKey.get(replacementKey)?.supersededBy;
+	let cursor = successor(replacementKey);
 
 	while (cursor) {
 		const nextKey = decisionIdKey(cursor);
@@ -145,7 +150,7 @@ export function assertNoDecisionSupersessionCycle(
 		}
 		if (visited.has(nextKey)) break;
 		visited.add(nextKey);
-		cursor = byKey.get(nextKey)?.supersededBy;
+		cursor = successor(nextKey);
 	}
 }
 
@@ -286,6 +291,22 @@ export function normalizeValidatedDocumentCreateInput(input: DocumentCreateInput
 	};
 }
 
+function documentReplacement({ content, clearContent }: Pick<DocumentUpdateInput, "content" | "clearContent">) {
+	if (clearContent !== undefined && typeof clearContent !== "boolean") {
+		throw new RecordRefusedError("Document clearContent must be a boolean.");
+	}
+	if (clearContent) {
+		if (content !== undefined) throw new RecordRefusedError("Cannot combine --content with --clear-content.");
+		return "";
+	}
+	if (content === undefined) return undefined;
+	if (typeof content !== "string") throw new RecordRefusedError("Document content must be a string.");
+	if (!content.trim()) {
+		throw new RecordRefusedError("Document content cannot be blank. Use --clear-content to erase the body.");
+	}
+	return content;
+}
+
 export function normalizeValidatedDocumentUpdateChanges(input: Omit<DocumentUpdateInput, "id" | "selectorKind">): {
 	title?: string;
 	content?: string;
@@ -304,9 +325,7 @@ export function normalizeValidatedDocumentUpdateChanges(input: Omit<DocumentUpda
 		}
 		title = input.title.trim();
 	}
-	if (input.content !== undefined && typeof input.content !== "string") {
-		throw new RecordRefusedError("Document content must be a string.");
-	}
+	const content = documentReplacement(input);
 	const path = normalizeValidatedDocumentPath(input.path, true);
 	const labels = normalizeValidatedDocumentLabels(input.labels);
 	const addLabels = normalizeValidatedDocumentLabels(input.addLabels, "Document addLabels");
@@ -317,7 +336,7 @@ export function normalizeValidatedDocumentUpdateChanges(input: Omit<DocumentUpda
 
 	return {
 		...(title !== undefined && { title }),
-		...(input.content !== undefined && { content: input.content }),
+		...(content !== undefined && { content }),
 		...(path !== undefined && { path }),
 		...(labels !== undefined && { labels }),
 		...(addLabels !== undefined && { addLabels }),

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { needsCompletionOverride } from '../../core/task-completion';
 import { type BoardStatusGroup, type Milestone, type Task } from '../../types';
 import { type ReorderTaskPayload } from '../lib/api';
 import {
@@ -17,6 +18,7 @@ import { useI18n } from '../contexts/I18nContext';
 import { useBoardCopyKey } from '../contexts/ProjectContext';
 import { type TaskNesting, useSubtaskLevels } from '../lib/task-nesting';
 import { type ColumnSortMode, readColumnSorts, rememberColumnSorts } from '../lib/task-view';
+import { useMilestoneLanes } from '../lib/use-milestone-lanes';
 import MilestoneProgress from './MilestoneProgress';
 import TaskColumn, { COLUMN_ACTION_BUTTON } from './TaskColumn';
 import { BoardLoadingSkeleton } from './BoardLoadingSkeleton';
@@ -41,6 +43,10 @@ interface BoardProps {
   milestoneEntities: Milestone[];
   archivedMilestones: Milestone[];
   laneMode: LaneMode;
+  /** Empty for the normal board. Each new query temporarily reveals all matching cards. */
+  filterKey?: string;
+  /** An explicit milestone filter opens that lane directly, even when it is complete. */
+  focusMilestone?: boolean;
   availablePriorities?: string[];
   hideEmptyColumns?: boolean;
   dateFormat?: string;
@@ -70,6 +76,8 @@ const Board: React.FC<BoardProps> = ({
   milestoneEntities,
   archivedMilestones,
   laneMode,
+  filterKey = '',
+  focusMilestone = false,
   availablePriorities,
   hideEmptyColumns = false,
   dateFormat,
@@ -89,7 +97,7 @@ const Board: React.FC<BoardProps> = ({
     rememberColumnSorts(copyKey, sorts);
   };
   const [updateError, setUpdateError] = useState<string | null>(null);
-  const { t } = useI18n();
+  const { t, tPlural } = useI18n();
   const [selectedTaskIds, setSelectedTaskIds] = useState<string[]>([]);
   const [selectionAnchorId, setSelectionAnchorId] = useState<string | null>(null);
   // True while a drag that moves the whole selection is in flight, so every selected card can
@@ -101,7 +109,6 @@ const Board: React.FC<BoardProps> = ({
   // Set one task after dragstart, never inside it: see handleColumnDragStart.
   const [hiddenColumnsRevealed, setHiddenColumnsRevealed] = useState(false);
   const revealHiddenColumnsTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [collapsedLanes, setCollapsedLanes] = useState<Record<string, boolean>>({});
   // Missing = combined column; null = all subcolumns; a status = a single visible subcolumn.
   const [openGroupsByLane, setOpenGroupsByLane] = useState<Map<string, Map<string, string | null>>>(() => new Map());
   // The subtask levels opened on the cards, kept here so filters and lanes do not reset them.
@@ -204,16 +211,19 @@ const Board: React.FC<BoardProps> = ({
       );
     if (landsWhereItAlreadyIs) return;
 
+    const force = selectedTasks.some((task) => needsCompletionOverride(task, targetStatus, statuses, task.status));
+    if (force && !window.confirm(t('taskDetails.confirmIncomplete'))) return;
     clearSelection();
     setBatchMoveStatus('');
-    await moveTasks(taskIds, targetStatus, targetMilestone, selectedTasks[0]);
+    await moveTasks(taskIds, targetStatus, targetMilestone, selectedTasks[0], force);
   };
 
-  const moveTasks = async (taskIds: string[], targetStatus: string, targetMilestone?: string | null, requestTask?: Task) => {
+  const moveTasks = async (taskIds: string[], targetStatus: string, targetMilestone?: string | null, requestTask?: Task, force = false) => {
     try {
       const result = await apiClient.moveTasks({
         taskIds,
         targetStatus,
+        ...(force && { force }),
         ...(targetMilestone !== undefined ? { targetMilestone } : {}),
       });
       const requested = new Set(taskIds.map((id) => canonicalTaskId(id)));
@@ -246,14 +256,18 @@ const Board: React.FC<BoardProps> = ({
     const task = resolution.status === 'found' ? resolution.task : undefined;
     if (task && resolveStatus(task.status) === status &&
         (targetMilestone === undefined || laneMilestone(task.milestone) === laneMilestone(targetMilestone))) return;
-    void moveTasks([id], status, targetMilestone, task);
+    const force = task && needsCompletionOverride(task, status, statuses, task.status);
+    if (force && !window.confirm(t('taskDetails.confirmIncomplete'))) return;
+    void moveTasks([id], status, targetMilestone, task, force);
   };
 
   const handleTaskReorder = async (payload: ReorderTaskPayload) => {
     try {
       const requestResolution = resolveTaskById(tasks, payload.taskId);
       const requestTask = requestResolution.status === 'found' ? requestResolution.task : undefined;
-      const result = await apiClient.reorderTask(payload);
+      const force = requestTask && needsCompletionOverride(requestTask, payload.targetStatus, statuses, requestTask.status);
+      if (force && !window.confirm(t('taskDetails.confirmIncomplete'))) return;
+      const result = await apiClient.reorderTask(force ? { ...payload, force } : payload);
       if (requestTask && onTasksUpdated) {
         onTasksUpdated(result.changedTasks ?? [result.task], requestTask);
       } else if (onRefreshData) await onRefreshData();
@@ -267,8 +281,7 @@ const Board: React.FC<BoardProps> = ({
     }
   };
 
-  // Lanes come from every task, so their order and keys, and the collapse state kept by key, stay put while the
-  // filters change. visibleLanes below hides a lane the filters leave empty.
+  // Lane order and progress come from the full board, independently of the visible columns.
   const lanes = useMemo(
     () => buildLanes(laneMode, tasks, milestoneEntities.map((milestone) => milestone.id), milestoneEntities, {
       archivedMilestoneIds,
@@ -277,7 +290,7 @@ const Board: React.FC<BoardProps> = ({
     [laneMode, tasks, milestoneEntities, archivedMilestoneIds, archivedMilestones]
   );
 
-  // What the columns show, and what lane counts and progress are computed from.
+  // Only cards that match the filters can be selected or moved.
   const visibleTasksByLane = useMemo(
     () =>
       groupTasksByLaneAndStatus(laneMode, lanes, statuses, visibleTasks, {
@@ -296,28 +309,25 @@ const Board: React.FC<BoardProps> = ({
     return statusMap.get(status) ?? [];
   };
 
-  const laneTaskCount = (laneKey: string): number => {
-    const statusMap = visibleTasksByLane.get(laneKey);
-    if (!statusMap) return 0;
-    let count = 0;
-    for (const list of statusMap.values()) {
-      count += list.length;
-    }
-    return count;
-  };
-
-  const getLaneProgress = (laneKey: string): number => {
-    const total = laneTaskCount(laneKey);
-    if (total === 0 || !terminalStatus) return 0;
-    const done = visibleTasksByLane.get(laneKey)?.get(terminalStatus)?.length ?? 0;
-    return Math.round((done / total) * 100);
-  };
-
   // Keep the focused stage and its reset button available even if a move empties the entire lane.
-  const visibleLanes = useMemo(() => {
-    if (laneMode !== 'milestone') return lanes;
-    return lanes.filter(l => laneTaskCount(l.key) > 0 || [...(openGroupsByLane.get(l.key)?.values() ?? [])].some(stage => stage !== null));
-  }, [laneMode, lanes, visibleTasksByLane, openGroupsByLane]);
+  const focusedLanes = useMemo(() => new Set(
+    [...openGroupsByLane].filter(([, groups]) => [...groups.values()].some(stage => stage !== null)).map(([key]) => key)
+  ), [openGroupsByLane]);
+  const { active, completed, history, hiddenKeys } = useMilestoneLanes(
+    lanes, statuses, visibleTasksByLane, filterKey, focusMilestone, focusedLanes
+  );
+
+  const movingHeader = useRef<string | null>(null);
+  React.useLayoutEffect(() => {
+    movingHeader.current = null;
+  });
+  const laneHeaderRef = (key: string) => (button: HTMLButtonElement | null) => {
+    if (!button) return;
+    if (movingHeader.current === key && document.activeElement === document.body) button.focus();
+    return () => {
+      if (button === document.activeElement) movingHeader.current = key;
+    };
+  };
 
   const availableStatuses = useMemo(() => {
     // Keep the existing board-wide empty-column rule. Empty columns are drop targets while dragging.
@@ -355,23 +365,6 @@ const Board: React.FC<BoardProps> = ({
 
   useEffect(() => cancelHiddenColumnsReveal, []);
 
-  // Only show lane headers when multiple lanes exist
-  const shouldShowLaneHeaders = useMemo(() => {
-    if (laneMode !== 'milestone') return false;
-    return visibleLanes.length > 1;
-  }, [laneMode, visibleLanes]);
-
-  // Only a lane header opens a collapsed lane, so a lane shown without one, the only lane left, is always open.
-  const isLaneCollapsed = (laneKey: string): boolean =>
-    shouldShowLaneHeaders && (collapsedLanes[laneKey] ?? false);
-
-  const toggleLaneCollapse = (laneKey: string) => {
-    setCollapsedLanes(prev => ({
-      ...prev,
-      [laneKey]: !prev[laneKey],
-    }));
-  };
-
   const setGroupView = (laneKey: string, groupTitle: string, status?: string | null) => {
     setOpenGroupsByLane((previous) => {
       const next = new Map(previous);
@@ -406,14 +399,13 @@ const Board: React.FC<BoardProps> = ({
 
   // A card hidden by a filter or a collapsed lane is no longer part of what the user sees, so it
   // must not ride along in a batch move. Pruning here keeps the selection equal to the visible cards.
+  const hasSelection = selectedTaskIds.length > 0 || selectionAnchorId !== null;
   useEffect(() => {
-    if (!canWrite) return;
-    const visibleIds = new Set(visibleTasks.map((task) => task.id));
+    if (!canWrite || !hasSelection) return;
+    const visibleIds = new Set<string>();
     for (const [laneKey, statusMap] of visibleTasksByLane) {
-      if (isLaneCollapsed(laneKey)) {
-        for (const laneTasks of statusMap.values()) for (const task of laneTasks) visibleIds.delete(task.id);
-        continue;
-      }
+      if (hiddenKeys.has(laneKey)) continue;
+      for (const cards of statusMap.values()) for (const card of cards) visibleIds.add(card.id);
       const openGroups = openGroupsByLane.get(laneKey);
       if (!openGroups) continue;
       for (const { group } of columns) {
@@ -430,8 +422,7 @@ const Board: React.FC<BoardProps> = ({
       return next.length === previous.length ? previous : next;
     });
     setSelectionAnchorId((previous) => (previous && visibleIds.has(previous) ? previous : null));
-    // biome-ignore lint/correctness/useExhaustiveDependencies: isLaneCollapsed is a plain render-scope helper; its inputs are listed.
-  }, [canWrite, visibleTasks, visibleTasksByLane, collapsedLanes, shouldShowLaneHeaders, openGroupsByLane, columns]);
+  }, [canWrite, hasSelection, visibleTasksByLane, hiddenKeys, openGroupsByLane, columns]);
 
   const handleQuickCreateTask = async (status: string, title: string, targetMilestone?: string | null, projectKey?: string) => {
     setUpdateError(null);
@@ -470,7 +461,7 @@ const Board: React.FC<BoardProps> = ({
   } : undefined;
 
   // Stretch the drop targets to the tallest column in this lane, not to the viewport height.
-  const renderColumns = (laneKey: string, targetMilestone?: string | null) => {
+  const renderColumns = (laneKey: string, targetMilestone?: string | null, stackOnMobile = false) => {
     const renderStatus = (
       status: string,
       stageHeading?: React.ComponentProps<typeof TaskColumn>['stageHeading'],
@@ -490,6 +481,7 @@ const Board: React.FC<BoardProps> = ({
         subtaskLevels={subtaskLevels}
         laneId={laneKey}
         targetMilestone={targetMilestone}
+        compactEmptyOnMobile={stackOnMobile}
         priorityOrder={availablePriorities}
         dateFormat={dateFormat}
         onCleanup={status === terminalStatus ? onCleanup : undefined}
@@ -498,7 +490,7 @@ const Board: React.FC<BoardProps> = ({
     );
 
     return (
-      <div className="grid grow grid-flow-col content-start items-stretch gap-3 overflow-x-auto pb-3 auto-cols-[minmax(13rem,1fr)] sm:auto-cols-[minmax(15rem,1fr)] lg:auto-cols-[minmax(16.5rem,1fr)]">
+      <div className={`grid grow content-start items-stretch gap-3 overflow-x-auto pb-3 auto-cols-[minmax(13rem,1fr)] sm:auto-cols-[minmax(15rem,1fr)] lg:auto-cols-[minmax(16.5rem,1fr)] ${stackOnMobile ? 'grid-cols-1 sm:grid-cols-none sm:grid-flow-col' : 'grid-flow-col'}`}>
         {columns.map(({ status, group }) => {
           if (!group) return availableStatuses.has(status) ? renderStatus(status, undefined, showsNoMatches) : null;
 
@@ -520,7 +512,7 @@ const Board: React.FC<BoardProps> = ({
               hidden={showsNoMatches && selectedStatus === undefined}
               // Keep the group's width when focusing so neighboring columns do not move.
               style={expanded ? { gridColumnEnd: `span ${group.stages.length}` } : undefined}
-              className="flex min-w-0 flex-col gap-2 rounded-panel border border-line-soft bg-surface-2/70 p-2"
+              className={`flex min-w-0 flex-col gap-2 rounded-panel border border-line-soft bg-surface-2/70 p-2 ${stackOnMobile ? 'max-sm:col-end-auto!' : ''}`}
             >
               <header className="flex min-h-8 items-center gap-1.5 px-1">
                 <button
@@ -550,7 +542,7 @@ const Board: React.FC<BoardProps> = ({
               </header>
               {expanded ? (
                 <div
-                  className="grid grow items-stretch gap-3"
+                  className={`grid grow items-stretch gap-3 ${stackOnMobile ? 'max-sm:grid-cols-1!' : ''}`}
                   style={{ gridTemplateColumns: `repeat(${stages.length}, minmax(0, 1fr))` }}
                 >
                   {stages.map((stage) => {
@@ -595,10 +587,29 @@ const Board: React.FC<BoardProps> = ({
     );
   };
 
+  const renderLane = (lane: (typeof active)[number]) => (
+    <LaneSection
+      key={lane.key}
+      headerRef={laneHeaderRef(lane.key)}
+      label={lane.isNoMilestone ? t('board.noMilestoneLane') : lane.label}
+      count={filterKey ? tPlural(lane.count, 'milestones.matchOne', 'milestones.matchOther') : lane.count}
+      progress={lane.progress}
+      nested={lane.inHistory}
+      isOpen={lane.isOpen}
+      onToggle={lane.onToggle}
+    >
+      {lane.isOpen && (
+        <div className="p-2 pb-4">
+          {renderColumns(lane.key, lane.milestone ?? null, lane.inHistory || Boolean(filterKey))}
+        </div>
+      )}
+    </LaneSection>
+  );
+
   return (
     // biome-ignore lint/a11y/useKeyWithClickEvents: Escape already clears the selection for keyboard users.
     <div
-      hidden={showsNoMatches && ![...openGroupsByLane.values()].some(groups => [...groups.values()].some(stage => stage !== null))}
+      hidden={showsNoMatches && !focusedLanes.size}
       className="flex w-full grow flex-col panel-gutter pt-2"
       onClick={(event) => {
         if (selectedTaskIds.length > 0 && event.target === event.currentTarget) clearSelection();
@@ -648,61 +659,57 @@ const Board: React.FC<BoardProps> = ({
         <BoardLoadingSkeleton columnCount={statuses.length} />
       ) : laneMode === 'milestone' ? (
         <div className="space-y-4 pb-4">
-          {visibleLanes.map((lane) => {
-            const taskCount = laneTaskCount(lane.key);
-            const progress = getLaneProgress(lane.key);
-            const isCollapsed = isLaneCollapsed(lane.key);
-            const laneLabel = lane.key === DEFAULT_LANE_KEY
-              ? t('board.allTasksLane')
-              : lane.isNoMilestone
-                ? t('board.noMilestoneLane')
-                : lane.label;
-
-            return (
-              <div key={lane.key} role="group" aria-label={laneLabel} className="overflow-hidden rounded-panel border border-line">
-                {/* Lane header inside the box */}
-                {shouldShowLaneHeaders && (
-                  <button
-                    type="button"
-                    onClick={() => toggleLaneCollapse(lane.key)}
-                    aria-expanded={!isCollapsed}
-                    className={`group flex w-full items-center justify-between gap-4 bg-surface-2 px-4 py-2.5 transition-colors duration-200 hover:bg-hover focus-ring ${!isCollapsed ? 'border-b border-line' : ''}`}
-                  >
-                    <div className="flex min-w-0 items-center gap-3">
-                      <svg
-                        className={`size-3.5 text-ink-3 transition-transform duration-200 ${isCollapsed ? '' : 'rotate-90'}`}
-                        fill="none"
-                        stroke="currentColor"
-                        viewBox="0 0 24 24"
-                        aria-hidden="true"
-                      >
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
-                      </svg>
-                      <h3 className="truncate text-sm font-semibold text-ink">
-                        {laneLabel}
-                      </h3>
-                      <span className="shrink-0 font-mono text-[11.5px] font-medium text-ink-3">
-                        {taskCount}
-                      </span>
-                    </div>
-
-                    <MilestoneProgress progress={progress} />
-                  </button>
-                )}
-
-                {/* Lane content - columns */}
-                {!isCollapsed && (
-                  <div className="p-2 pb-4">
-                    {renderColumns(lane.key, lane.milestone ?? null)}
-                  </div>
-                )}
-              </div>
-            );
-          })}
+          {active.map(renderLane)}
+          {completed.length > 0 && (
+            <LaneSection label={t('milestones.completedMilestones')} count={completed.length} {...history}>
+              {history.isOpen && completed.map(renderLane)}
+            </LaneSection>
+          )}
         </div>
       ) : renderColumns(DEFAULT_LANE_KEY)}
     </div>
   );
 };
+
+interface LaneSectionProps {
+  label: string;
+  headerRef?: React.Ref<HTMLButtonElement>;
+  count: number | string;
+  progress?: number;
+  nested?: boolean;
+  isOpen: boolean;
+  onToggle: () => void;
+  children: React.ReactNode;
+}
+
+/** One disclosure for a lane or the group of completed lanes. Closed sections do not mount their cards. */
+function LaneSection({ label, headerRef, count, progress, nested, isOpen, onToggle, children }: LaneSectionProps) {
+  const contentId = React.useId();
+  const Heading = nested ? 'h3' : 'h2';
+  const sectionStyle = nested ? 'border-b border-line last:border-b-0' : 'overflow-hidden rounded-panel border border-line';
+  const headerStyle = nested ? 'pl-7 font-medium' : 'bg-surface-2 pl-3 font-semibold';
+  return (
+    <div role="group" aria-label={label} className={sectionStyle}>
+      <Heading>
+        <button
+          ref={headerRef}
+          type="button"
+          onClick={onToggle}
+          aria-expanded={isOpen}
+          aria-controls={contentId}
+          className={`flex w-full items-center gap-2 py-2.5 pr-3 text-left text-sm text-ink
+            transition-colors duration-200 hover:bg-hover focus-ring focus-visible:-outline-offset-2
+            ${headerStyle} ${isOpen ? 'border-b border-line' : ''}`}
+        >
+          <ChevronRightIcon className={`size-3.5 shrink-0 text-ink-3 transition-transform ${isOpen ? 'rotate-90' : ''}`} />
+          <span className="min-w-0 wrap-anywhere">{label}</span>
+          <span className="mr-auto shrink-0 font-mono text-[11.5px] font-medium text-ink-3">{count}</span>
+          {progress !== undefined && <MilestoneProgress progress={progress} />}
+        </button>
+      </Heading>
+      <div id={contentId} hidden={!isOpen}>{children}</div>
+    </div>
+  );
+}
 
 export default Board;

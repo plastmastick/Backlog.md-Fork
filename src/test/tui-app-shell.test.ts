@@ -1,11 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { $ } from "bun";
 import { Core } from "../core/backlog.ts";
+import { addConfiguredSubprojects } from "../file-system/workspace.ts";
 import { runBacklogTuiShell } from "../ui/app-shell.ts";
+import { editTaskQuestions } from "../ui/components/task-questions.ts";
+import { TUI_TABS } from "../ui/components/top-nav.ts";
 import { getTuiTheme, setTuiColorMode, tuiFg } from "../ui/theme.ts";
 import { createProgram, createScreen, type ScreenInterface } from "../ui/tui.ts";
 import { getTestCliPath } from "./test-cli.ts";
@@ -20,18 +23,23 @@ const KEY_SEQUENCES: Record<"tab" | "S-tab" | "escape" | "enter", string> = {
 interface HeadlessHarness {
 	screen: ScreenInterface;
 	getRawOutput(): string;
+	hasCellUnderline(col: number, row: number): boolean;
+	hasCellPillBg(col: number, row: number): boolean;
+	isTopTabActive(tabLabel: string): boolean;
 	getLine(row: number): string;
 	getLines(): string[];
 	getText(): string;
 	press(key: "tab" | "S-tab" | "escape" | "enter"): void;
 	typeText(value: string): void;
 	click(x: number, y: number): void;
+	wheel(x: number, y: number, direction: "up" | "down"): void;
 	moveMouse(x: number, y: number): void;
+	resizeWidth(width: number): void;
 	waitFor(predicate: () => boolean, timeoutMs?: number): Promise<void>;
 	destroy(): void;
 }
 
-function createHeadlessHarness(cols = 145, rows = 38): HeadlessHarness {
+function createHeadlessHarness(cols = 148, rows = 38): HeadlessHarness {
 	const input = new PassThrough() as PassThrough & { isTTY?: boolean; setRawMode?: () => void };
 	input.isTTY = true;
 	input.setRawMode = () => {};
@@ -57,10 +65,27 @@ function createHeadlessHarness(cols = 145, rows = 38): HeadlessHarness {
 		forceUnicode: true,
 	}) as ScreenInterface & {
 		lines?: Array<Array<[number, string]>>;
+		codeAttr?: (id: number) => string;
 		enableInput?: () => void;
 		destroyed?: boolean;
 	};
 	rawScreen.enableInput?.();
+
+	const getCellSgrCodes = (col: number, row: number): string[] => {
+		const cell = rawScreen.lines?.[row]?.[col];
+		if (!cell || typeof rawScreen.codeAttr !== "function") return [];
+		const sgr = rawScreen.codeAttr(cell[0]);
+		if (!sgr.startsWith("\x1b[") || !sgr.endsWith("m")) return [];
+		return sgr.slice(2, -1).split(";");
+	};
+
+	const hasCellUnderline = (col: number, row: number): boolean => getCellSgrCodes(col, row).includes("4");
+
+	const hasCellPillBg = (col: number, row: number): boolean =>
+		getCellSgrCodes(col, row).some((code) => {
+			const n = Number(code);
+			return n === 7 || n === 48 || (n >= 40 && n <= 47) || (n >= 100 && n <= 107);
+		});
 
 	const getLine = (row: number): string => {
 		const cells = rawScreen.lines?.[row];
@@ -74,6 +99,16 @@ function createHeadlessHarness(cols = 145, rows = 38): HeadlessHarness {
 		return out.replace(/\s+$/, "");
 	};
 
+	const isTopTabActive = (tabLabel: string): boolean => {
+		const line0 = getLine(0);
+		const idx = line0.indexOf(tabLabel);
+		if (idx < 0) return false;
+		const startAttr = rawScreen.lines?.[0]?.[idx]?.[0];
+		const endAttr = rawScreen.lines?.[0]?.[idx + tabLabel.length - 1]?.[0];
+		const outsideAttr = rawScreen.lines?.[0]?.[Math.max(0, idx - 2)]?.[0];
+		return startAttr !== undefined && startAttr === endAttr && startAttr !== outsideAttr && hasCellPillBg(idx, 0);
+	};
+
 	const getLines = (): string[] => Array.from({ length: rows }, (_, r) => getLine(r));
 	const getText = (): string => getLines().join("\n");
 
@@ -81,6 +116,11 @@ function createHeadlessHarness(cols = 145, rows = 38): HeadlessHarness {
 		const cx = Math.max(1, Math.floor(x) + 1);
 		const cy = Math.max(1, Math.floor(y) + 1);
 		input.write(Buffer.from(`\x1b[<0;${cx};${cy}M\x1b[<0;${cx};${cy}m`, "utf8"));
+	};
+
+	const wheel = (x: number, y: number, direction: "up" | "down"): void => {
+		const button = direction === "up" ? 64 : 65;
+		input.write(`\x1b[<${button};${x + 1};${y + 1}M`);
 	};
 
 	const moveMouse = (x: number, y: number): void => {
@@ -98,6 +138,7 @@ function createHeadlessHarness(cols = 145, rows = 38): HeadlessHarness {
 	};
 
 	const waitFor = async (predicate: () => boolean, timeoutMs = 2000): Promise<void> => {
+		await new Promise<void>((r) => setImmediate(r));
 		const deadline = Date.now() + timeoutMs;
 		while (Date.now() < deadline) {
 			rawScreen.render();
@@ -119,13 +160,21 @@ function createHeadlessHarness(cols = 145, rows = 38): HeadlessHarness {
 	return {
 		screen: rawScreen,
 		getRawOutput: () => rawOutput,
+		hasCellUnderline,
+		hasCellPillBg,
+		isTopTabActive,
 		getLine,
 		getLines,
 		getText,
 		press,
 		typeText,
 		click,
+		wheel,
 		moveMouse,
+		resizeWidth(width) {
+			output.columns = width;
+			output.emit("resize");
+		},
 		waitFor,
 		destroy,
 	};
@@ -170,6 +219,268 @@ describe("Backlog TUI 2.0 9-tab shell, mouse parity, and terminal-adaptive theme
 		expect(tuiFg("Backlog", mono.accent)).toBe("Backlog");
 	});
 
+	it("shows the dependency title and readiness from the selected branch task's commit", async () => {
+		await $`git init -b main`.cwd(testDir).quiet();
+		const config = await core.fs.loadConfig();
+		if (!config) throw new Error("Missing test config");
+		await core.fs.saveConfig({ ...config, filesystemOnly: false, checkActiveBranches: true, remoteOperations: false });
+		await core.createTaskFromInput({ title: "Original prerequisite" }, false);
+		await $`git add .`.cwd(testDir).quiet();
+		await $`git commit -m initial`.cwd(testDir).quiet();
+		await $`git switch -c feature`.cwd(testDir).quiet();
+		await core.createTaskFromInput({ title: "Only on feature", dependencies: ["TASK-1"] }, false);
+		await $`git add backlog`.cwd(testDir).quiet();
+		await $`git commit -m child`.cwd(testDir).quiet();
+		await $`git switch main`.cwd(testDir).quiet();
+		await core.updateTaskFromInput("1", { title: "Changed on main", status: "Done" }, false);
+		const harness = createHeadlessHarness(140, 40);
+		const shell = runBacklogTuiShell({
+			core,
+			initialTab: "tasks",
+			filter: { searchQuery: "Only on feature" },
+			screen: harness.screen,
+			exitOnQuit: false,
+		});
+		try {
+			await harness.waitFor(() => harness.getText().includes("Blocked by TASK-1"));
+			expect(harness.getText()).toContain("Original prerequisite");
+			expect(harness.getText()).not.toContain("Changed on main");
+		} finally {
+			harness.typeText("q");
+			await shell;
+			harness.destroy();
+		}
+	});
+
+	it("shows a new task from another worktree while the task list stays open", async () => {
+		await $`git init -b main`.cwd(testDir).quiet();
+		const config = await core.fs.loadConfig();
+		if (!config) throw new Error("Missing test config");
+		await core.fs.saveConfig({ ...config, filesystemOnly: false, checkActiveBranches: true, remoteOperations: false });
+		await core.createTaskFromInput({ title: "First item" }, false);
+		await $`git add .`.cwd(testDir).quiet();
+		await $`git commit -m initial`.cwd(testDir).quiet();
+		const sibling = `${testDir}-linked`;
+		await $`git worktree add -b working ${sibling}`.cwd(testDir).quiet();
+		const harness = createHeadlessHarness(110, 30);
+		const shell = runBacklogTuiShell({ core, initialTab: "tasks", screen: harness.screen, exitOnQuit: false });
+		try {
+			await harness.waitFor(() => harness.getText().includes("First item"));
+			const other = new Core(sibling);
+			await other.createTaskFromInput({ title: "Linked work" }, false);
+			await harness.waitFor(() => harness.getText().includes("Linked work"));
+			await other.archiveTask("TASK-2", false);
+			await harness.waitFor(() => !harness.getText().includes("Linked work"));
+			expect(harness.getText()).toContain("First item");
+		} finally {
+			harness.typeText("q");
+			await shell;
+			harness.destroy();
+			await $`git worktree remove --force ${sibling}`.cwd(testDir).quiet();
+		}
+	});
+
+	it("shows the whole decision when its author added text outside the managed sections", async () => {
+		await writeFile(
+			join(core.filesystem.decisionsDir, "Return-dates.md"),
+			[
+				"---",
+				"id: decision-1",
+				"title: Return dates",
+				"status: proposed",
+				"date: 2026-03-01",
+				"---",
+				"Applies to all branches.",
+				"## Context",
+				"<!-- SECTION:CONTEXT:BEGIN -->",
+				"Branches work in several time zones.",
+				"<!-- SECTION:CONTEXT:END -->",
+				"## Decision",
+				"Use the branch date.",
+				"## Evidence",
+				"Three pilot branches used the same date.",
+				"## Context",
+				"Weekend support is required too.",
+			].join("\n"),
+		);
+		const harness = createHeadlessHarness();
+		const shell = runBacklogTuiShell({ core, initialTab: "decisions", screen: harness.screen, exitOnQuit: false });
+		try {
+			await harness.waitFor(() => harness.getText().includes("Use the branch date."));
+			const text = harness.getText();
+			expect(text).toContain("Applies to all branches.");
+			expect(text).toContain("Three pilot branches used the same date.");
+			expect(text).toContain("Weekend support is required too.");
+			expect(text.match(/Branches work in several time zones\./g)).toHaveLength(1);
+			expect(text).not.toContain("SECTION:CONTEXT");
+			harness.typeText("q");
+			await shell;
+		} finally {
+			harness.destroy();
+		}
+	});
+
+	it("shows decision dates in the project's date format and leaves the decision files unchanged", async () => {
+		const config = await core.fs.loadConfig();
+		if (!config) throw new Error("Missing test config");
+		await core.fs.saveConfig({ ...config, dateFormat: "dd/mm/yyyy" });
+		const recent = await core.createDecisionFromInput({ title: "Recent rule", decision: "Recent text." });
+		const [, year, month, day, time] = recent.date.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}:\d{2})/) ?? [];
+		if (!time) throw new Error(`Expected a stored timestamp, got ${recent.date}`);
+		const recentFile = join(core.filesystem.decisionsDir, recent.path ?? "");
+		// Decisions written by older releases can carry a date with no time.
+		const legacyFile = join(core.filesystem.decisionsDir, "Legacy-rule.md");
+		await writeFile(
+			legacyFile,
+			[
+				"---",
+				"id: decision-2",
+				"title: Legacy rule",
+				"status: accepted",
+				"date: 2025-06-08",
+				"---",
+				"Legacy text.",
+			].join("\n"),
+		);
+		const readFiles = () => Promise.all([Bun.file(recentFile).text(), Bun.file(legacyFile).text()]);
+		const filesBefore = await readFiles();
+		const harness = createHeadlessHarness();
+		const shell = runBacklogTuiShell({ core, initialTab: "decisions", screen: harness.screen, exitOnQuit: false });
+		try {
+			await harness.waitFor(() => harness.getText().includes("Recent text."));
+			expect(harness.getText()).toContain(`Date: ${day}/${month}/${year} ${time}`);
+			expect(harness.getText()).not.toContain(recent.date);
+			harness.typeText("\x1b[B");
+			await harness.waitFor(() => harness.getText().includes("Legacy text."));
+			expect(harness.getText()).toContain("Date: 08/06/2025");
+			expect(harness.getText()).not.toContain("08/06/2025 00:00");
+		} finally {
+			harness.typeText("q");
+			await shell;
+			harness.destroy();
+		}
+		expect(await readFiles()).toEqual(filesBefore);
+	});
+
+	it("fits Overview counts and keeps the selected draft across resizes", async () => {
+		await core.createDecisionFromInput({
+			title: "Keep result history for the last three billing periods",
+			status: "proposed",
+			context: "Agents can compare prices.",
+			decision: "Retain three results.",
+		});
+		const title = "Allow staff to compare this month with last month";
+		const { task: draft } = await core.createTaskFromInput({ title, status: "Draft" });
+		const harness = createHeadlessHarness(80, 28);
+		const shell = runBacklogTuiShell({ core, initialTab: "overview", screen: harness.screen, exitOnQuit: false });
+		try {
+			await harness.waitFor(() => harness.getText().includes(draft.id));
+			const pulse = harness.getLines().find((line) => line.includes("Active:"));
+			expect(pulse).toContain("Waiting: 2");
+			expect(pulse).toContain("Drafts: 1");
+			expect(harness.getText()).toContain("… (proposed decision)");
+			expect(harness.getText()).toContain("… (draft)");
+			harness.typeText("\x1b[B");
+			await harness.waitFor(() => harness.getText().includes("Draft awaiting"));
+			harness.resizeWidth(160);
+			await harness.waitFor(() => harness.getText().includes(`${title} (draft)`));
+			harness.press("enter");
+			await harness.waitFor(() => harness.isTopTabActive("[5]Drafts"));
+			expect(harness.getText()).toContain(draft.id);
+		} finally {
+			harness.typeText("q");
+			await shell;
+			harness.destroy();
+		}
+	});
+
+	it("shows the owner and opens the correct workspace draft when IDs repeat", async () => {
+		const title = "Allow staff to compare this month with last month";
+		for (const name of ["Shop", "Billing"]) {
+			const root = join(testDir, name);
+			await mkdir(root);
+			const child = new Core(root);
+			await initializeFilesystemTestProject(child, `${name} Web`);
+			await child.createTaskFromInput({ title, status: "Draft", description: `Review the ${name} ledger.` });
+		}
+		await addConfiguredSubprojects(testDir, ["./Shop", "./Billing"]);
+		const harness = createHeadlessHarness(80, 28);
+		const shell = runBacklogTuiShell({
+			core,
+			workspaceRoot: testDir,
+			initialTab: "overview",
+			screen: harness.screen,
+			exitOnQuit: false,
+		});
+		try {
+			await harness.waitFor(() => harness.getText().includes("DRAFT-1"));
+			const rows = harness.getLines().filter((line) => line.includes("DRAFT-1:"));
+			expect(rows).toHaveLength(2);
+			expect(rows[0]).toContain("(Shop Web)");
+			expect(rows[1]).toContain("(Billing Web)");
+			harness.resizeWidth(160);
+			await harness.waitFor(() => harness.getText().includes(`${title} (Billing Web)`));
+			harness.typeText("\x1b[B");
+			await harness.waitFor(() => harness.getText().includes("Review the Billing ledger."));
+			harness.press("enter");
+			await harness.waitFor(() => harness.isTopTabActive("[5]Drafts") && harness.getText().includes("Draft Preview"));
+			expect(harness.getText()).toContain("Review the Billing ledger.");
+			expect(harness.getText()).not.toContain("Review the Shop ledger.");
+		} finally {
+			harness.typeText("q");
+			await shell;
+			harness.destroy();
+		}
+	});
+
+	it("opens the selected workspace decision in the root project after a live rename", async () => {
+		const childRoot = join(testDir, "shop");
+		await mkdir(childRoot);
+		const child = new Core(childRoot);
+		await initializeFilesystemTestProject(child, "Shop");
+		await addConfiguredSubprojects(testDir, ["./shop"]);
+		for (const project of [core, child]) {
+			await project.createDecisionFromInput({
+				title: "Reporting",
+				status: "proposed",
+				context: "Keep an audit trail.",
+			});
+			await project.createDecisionFromInput({
+				title: "Refunds",
+				status: "proposed",
+				context: project === core ? "All divisions." : "Online orders only.",
+			});
+		}
+		const harness = createHeadlessHarness(168, 34);
+		const shell = runBacklogTuiShell({
+			core,
+			workspaceRoot: testDir,
+			initialTab: "overview",
+			screen: harness.screen,
+			exitOnQuit: false,
+		});
+		try {
+			await harness.waitFor(() => harness.getText().includes("Refunds (Apollo Studio)"));
+			if (!harness.getText().includes("All divisions.")) harness.typeText("\x1b[B");
+			await harness.waitFor(() => harness.getText().includes("All divisions."));
+			await core.updateDecisionFromInput("decision-2", { title: "Returns" });
+			await harness.waitFor(() => harness.getText().includes("Returns (Apollo Studio)"));
+			expect(harness.getText()).toContain("All divisions.");
+			const open = harness.getLines().findIndex((line) => line.includes("[Enter]Open"));
+			expect(open).toBeGreaterThan(0);
+			harness.click(harness.getLine(open).indexOf("[Enter]Open") + 2, open);
+			await harness.waitFor(
+				() => harness.isTopTabActive("[7]Decisions") && harness.getText().includes("Decisions (2)"),
+			);
+			expect(harness.getText()).toContain("All divisions.");
+			expect(harness.getText()).not.toContain("Online orders only.");
+		} finally {
+			harness.typeText("q");
+			await shell;
+			harness.destroy();
+		}
+	});
+
 	it("navigates all 9 numbered tabs via 1-9, Tab, Shift+Tab, CommandPalette, and mouse clicks", async () => {
 		const taskRes = await core.createTaskFromInput({
 			title: "Ship 9-tab TUI shell",
@@ -184,7 +495,7 @@ describe("Backlog TUI 2.0 9-tab shell, mouse parity, and terminal-adaptive theme
 		await core.updateTaskFromInput(taskRes.task.id, { milestone: "m-0" }, false, { includeCrossBranch: false });
 		await core.createDocumentFromInput({
 			title: "TUI Architecture",
-			content: "# TUI Architecture\n\nSingle-screen 9-tab layout.",
+			content: "# TUI Architecture\n\nSingle-screen 9-tab layout.\n\n# Keyboard navigation",
 		});
 		const adr = await core.createDecisionFromInput({
 			title: "Adopt neo-neo-bblessed 2.0",
@@ -203,45 +514,52 @@ describe("Backlog TUI 2.0 9-tab shell, mouse parity, and terminal-adaptive theme
 		});
 
 		try {
-			await harness.waitFor(() => harness.getLine(0).includes("[1 Overview]"));
+			await harness.waitFor(
+				() => harness.isTopTabActive("[1]Overview") && harness.getText().includes("Ship 9-tab TUI shell"),
+			);
 			// Verify SGR mouse mode (?1006h) is enabled and broken UTF-8 mouse mode (?1005l) is disabled
 			expect(harness.getRawOutput()).toContain("\x1b[?1006h");
 			expect(harness.getRawOutput()).toContain("\x1b[?1005l");
 
 			const topBar = harness.getLine(0);
 			for (const numberedLabel of [
-				"[1 Overview]",
-				"2 Kanban",
-				"3 Tasks",
-				"4 Milestones",
-				"5 Drafts",
-				"6 Docs",
-				"7 Decisions",
-				"8 Statistics",
-				"9 Settings",
+				"[1]Overview",
+				"[2]Kanban",
+				"[3]Tasks",
+				"[4]Milestones",
+				"[5]Drafts",
+				"[6]Docs",
+				"[7]Decisions",
+				"[8]Statistics",
+				"[9]Settings",
 			]) {
 				expect(topBar).toContain(numberedLabel);
 			}
+			expect(topBar).not.toContain("[1] Overview");
+			expect(harness.isTopTabActive("[2]Kanban")).toBe(false);
 			await harness.waitFor(() => harness.getText().includes("Ship 9-tab TUI shell"));
+			expect(harness.getLine(37)).toContain("[q]Quit");
 
 			// Tab -> Kanban -> Tab -> Tasks -> Shift+Tab -> Kanban -> Shift+Tab -> Overview
 			harness.press("tab");
-			await harness.waitFor(() => harness.getLine(0).includes("[2 Kanban]"));
+			await harness.waitFor(() => harness.isTopTabActive("[2]Kanban"));
 			harness.press("tab");
-			await harness.waitFor(() => harness.getLine(0).includes("[3 Tasks]"));
+			await harness.waitFor(() => harness.isTopTabActive("[3]Tasks"));
 			harness.press("S-tab");
-			await harness.waitFor(() => harness.getLine(0).includes("[2 Kanban]"));
+			await harness.waitFor(() => harness.isTopTabActive("[2]Kanban"));
 			harness.press("S-tab");
-			await harness.waitFor(() => harness.getLine(0).includes("[1 Overview]"));
+			await harness.waitFor(() => harness.isTopTabActive("[1]Overview"));
 
 			// Direct 1-9 number key switching
 			harness.typeText("4");
-			await harness.waitFor(() => harness.getLine(0).includes("[4 Milestones]"));
+			await harness.waitFor(() => harness.isTopTabActive("[4]Milestones"));
 			await harness.waitFor(() => harness.getText().includes("v2.0 Launch"));
 
 			harness.typeText("6");
-			await harness.waitFor(() => harness.getLine(0).includes("[6 Docs]"));
-			await harness.waitFor(() => harness.getText().includes("TUI Architecture"));
+			await harness.waitFor(() => harness.isTopTabActive("[6]Docs"));
+			await harness.waitFor(() => harness.getText().includes("Keyboard navigation"));
+			// One title in the list and one in the reader.
+			expect(harness.getText().match(/TUI Architecture/g)).toHaveLength(2);
 
 			const clickTopBarLabel = (needle: string) => {
 				const line0 = harness.getLine(0);
@@ -250,37 +568,61 @@ describe("Backlog TUI 2.0 9-tab shell, mouse parity, and terminal-adaptive theme
 				harness.click(col + 1, 0);
 			};
 
-			// Hover over 7 Decisions on row 0 and move cursor off row 0 to verify mouseout clears hover
-			const decisionsCol = harness.getLine(0).indexOf("7 Decisions");
-			expect(decisionsCol).toBeGreaterThan(0);
-			harness.moveMouse(decisionsCol + 2, 0);
-			harness.moveMouse(decisionsCol + 2, 6);
+			// Hover over [4]Milestones on row 0: only "[4]Milestones" is underlined (not padding spaces or tabs to its right)
+			const milesLabel = "[4]Milestones";
+			const milesCol = harness.getLine(0).indexOf(milesLabel);
+			const draftsCol = harness.getLine(0).indexOf("[5]Drafts");
+			const decisionsCol = harness.getLine(0).indexOf("[7]Decisions");
+			const settingsCol = harness.getLine(0).indexOf("[9]Settings");
+			expect(milesCol).toBeGreaterThan(0);
+			harness.moveMouse(milesCol + 2, 0);
+			await harness.waitFor(() => harness.hasCellUnderline(milesCol, 0));
+			expect(harness.hasCellUnderline(milesCol + milesLabel.length - 1, 0)).toBe(true);
+			expect(harness.hasCellUnderline(milesCol - 1, 0)).toBe(false);
+			expect(harness.hasCellUnderline(milesCol + milesLabel.length, 0)).toBe(false);
+			expect(harness.hasCellUnderline(draftsCol, 0)).toBe(false);
+			expect(harness.hasCellUnderline(decisionsCol, 0)).toBe(false);
+			expect(harness.hasCellUnderline(settingsCol, 0)).toBe(false);
 
-			// Mouse-click Decisions tab -> click [C Accept] action pill in right pane
-			clickTopBarLabel("7 Decisions");
-			await harness.waitFor(() => harness.getLine(0).includes("[7 Decisions]"));
+			// Moving cursor off row 0 triggers mouseout and clears the underline completely
+			harness.moveMouse(milesCol + 2, 6);
+			await harness.waitFor(() => !harness.hasCellUnderline(milesCol, 0));
+
+			// Mouse-click Decisions tab -> click [C]Accept action pill in right pane (and verify mouse-only filter pills omit brackets)
+			clickTopBarLabel("[7]Decisions");
+			await harness.waitFor(() => harness.isTopTabActive("[7]Decisions"));
 			await harness.waitFor(() => harness.getText().includes("Adopt neo-neo-bblessed 2.0"));
-			const acceptRow = harness.getLines().findIndex((line) => line.includes("C Accept"));
+			expect(harness.getText()).not.toContain("[Archived]");
+			const acceptRow = harness.getLines().findIndex((line) => line.includes("[C]Accept"));
 			expect(acceptRow).toBeGreaterThan(0);
-			const acceptCol = harness.getLine(acceptRow).indexOf("C Accept");
+			const acceptCol = harness.getLine(acceptRow).indexOf("[C]Accept");
 			harness.click(acceptCol + 1, acceptRow);
 			await harness.waitFor(() => harness.getText().includes(`Accepted ${adr.id}`));
 			expect((await core.getDecision(adr.id))?.status.toLowerCase()).toBe("accepted");
 
-			// Mouse-click Drafts tab -> click [P Promote to Task] action pill
-			clickTopBarLabel("5 Drafts");
-			await harness.waitFor(() => harness.getLine(0).includes("[5 Drafts]"));
+			// Mouse-click Drafts tab -> verify ConfirmPopup [Y]Yes / [N]No buttons via [A]Archive, then click [P]Promote to Task
+			clickTopBarLabel("[5]Drafts");
+			await harness.waitFor(() => harness.isTopTabActive("[5]Drafts"));
 			await harness.waitFor(() => harness.getText().includes(draftRes.task.id));
-			const promoteRow = harness.getLines().findIndex((line) => line.includes("P Promote to Task"));
+			const archiveRow = harness.getLines().findIndex((line) => line.includes("[A]Archive"));
+			expect(archiveRow).toBeGreaterThan(0);
+			harness.click(harness.getLine(archiveRow).indexOf("[A]Archive") + 2, archiveRow);
+			await harness.waitFor(() => harness.getText().includes("[Y]Yes") && harness.getText().includes("[N]No"));
+			expect(harness.getText()).not.toContain("[ No ]");
+			const noBtnRow = harness.getLines().findIndex((line) => line.includes("[N]No"));
+			harness.click(harness.getLine(noBtnRow).indexOf("[N]No") + 1, noBtnRow);
+			await harness.waitFor(() => !harness.getText().includes("Archive Draft"));
+
+			const promoteRow = harness.getLines().findIndex((line) => line.includes("[P]Promote to Task"));
 			expect(promoteRow).toBeGreaterThan(0);
-			const promoteCol = harness.getLine(promoteRow).indexOf("P Promote to Task");
+			const promoteCol = harness.getLine(promoteRow).indexOf("[P]Promote to Task");
 			harness.click(promoteCol + 2, promoteRow);
 			await harness.waitFor(() => harness.getText().includes("Promoted"));
 			expect(await core.filesystem.listDrafts()).toHaveLength(0);
 
-			// Mouse-click Settings tab -> single-click Hide Empty Columns toggle row
-			clickTopBarLabel("9 Settings");
-			await harness.waitFor(() => harness.getLine(0).includes("[9 Settings]"));
+			// Mouse-click Settings tab -> single-click Hide Empty Columns toggle row, and verify TextPromptPopup [Enter]Add / [Esc]Cancel buttons
+			clickTopBarLabel("[9]Settings");
+			await harness.waitFor(() => harness.isTopTabActive("[9]Settings"));
 			await harness.waitFor(() => harness.getText().includes("Hide Empty Columns"));
 			const hideEmptyRow = harness.getLines().findIndex((line) => line.includes("Hide Empty Columns"));
 			expect(hideEmptyRow).toBeGreaterThan(0);
@@ -288,13 +630,26 @@ describe("Backlog TUI 2.0 9-tab shell, mouse parity, and terminal-adaptive theme
 			await harness.waitFor(() => harness.getText().includes("hideEmptyColumns: ON"));
 			expect((await core.filesystem.loadConfig())?.hideEmptyColumns).toBe(true);
 
+			const addDodRow = harness.getLines().findIndex((line) => line.includes("[+]Add DoD"));
+			expect(addDodRow).toBeGreaterThan(0);
+			harness.click(harness.getLine(addDodRow).indexOf("[+]Add DoD") + 2, addDodRow);
+			await harness.waitFor(
+				() => harness.getText().includes("[Enter]Add") && harness.getText().includes("[Esc]Cancel"),
+			);
+			expect(harness.getText()).not.toContain("[ Cancel ]");
+			const cancelBtnRow = harness
+				.getLines()
+				.findIndex((line) => line.includes("[Esc]Cancel") && line.includes("[Enter]Add"));
+			harness.click(harness.getLine(cancelBtnRow).indexOf("[Esc]Cancel") + 2, cancelBtnRow);
+			await harness.waitFor(() => !harness.getText().includes("[Enter]Add"));
+
 			// Re-open CommandPalette and click "Go to Overview" row with the mouse
 			clickTopBarLabel("[Ctrl+P]");
 			await harness.waitFor(() => harness.getText().includes("Go to Overview"));
 			const overviewCmdRow = harness.getLines().findIndex((line) => line.includes("Go to Overview"));
 			expect(overviewCmdRow).toBeGreaterThan(0);
 			harness.click(48, overviewCmdRow);
-			await harness.waitFor(() => harness.getLine(0).includes("[1 Overview]"));
+			await harness.waitFor(() => harness.isTopTabActive("[1]Overview"));
 
 			// Mouse-click [q] Quit in footer ActionBar
 			const footerRow = 37;
@@ -302,6 +657,574 @@ describe("Backlog TUI 2.0 9-tab shell, mouse parity, and terminal-adaptive theme
 			expect(quitCol).toBeGreaterThan(0);
 			harness.click(quitCol + 1, footerRow);
 			await shellPromise;
+		} finally {
+			harness.destroy();
+		}
+	});
+
+	it("keeps rejected comment text in the task viewer and appends the corrected comment once", async () => {
+		const { task } = await core.createTaskFromInput({ title: "Payment history" });
+		const harness = createHeadlessHarness();
+		const shell = runBacklogTuiShell({ core, initialTab: "tasks", screen: harness.screen, exitOnQuit: false });
+		try {
+			await harness.waitFor(() => harness.getText().includes("Payment history"));
+			harness.typeText("c");
+			await harness.waitFor(() => harness.getText().includes("Add comment"));
+			// The terminal starts reading on the turn after focus so the opening key is ignored.
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			harness.typeText("Checked invoices");
+			await harness.waitFor(() => harness.getText().includes("Checked invoices"));
+			harness.press("escape");
+			await harness.waitFor(() => harness.getText().includes("Keep editing"));
+			harness.typeText("n");
+			await harness.waitFor(() => !harness.getText().includes("Keep editing"));
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			harness.press("enter");
+			harness.typeText("---");
+			harness.typeText("\x13");
+			await harness.waitFor(() => harness.getText().includes("delimiter"));
+			expect(harness.getText()).toContain("Checked invoices");
+			expect((await core.filesystem.loadTask(task.id))?.comments ?? []).toHaveLength(0);
+			harness.typeText(" notesX");
+			harness.typeText("\x7f"); // Remove the typo with Backspace.
+			harness.typeText("\x1b[D"); // Switch fields with the cursor inside a word.
+			harness.press("tab");
+			await harness.waitFor(() => harness.getText().includes("--- notes"));
+			harness.typeText("Alex");
+			harness.typeText("\x13");
+			await harness.waitFor(() => harness.getText().includes("Comments") && !harness.getText().includes("Add comment"));
+			expect(harness.getText()).toContain("Checked invoices");
+			expect((await core.filesystem.loadTask(task.id))?.comments).toEqual([
+				expect.objectContaining({ body: "Checked invoices\n--- notes", author: "Alex" }),
+			]);
+			harness.typeText("q");
+			await shell;
+		} finally {
+			harness.destroy();
+		}
+	});
+
+	it("asks before discarding typed question text and closes an untouched promote prompt at once", async () => {
+		const { task } = await core.createTaskFromInput({ title: "Promo codes" });
+		await core.updateTaskFromInput(task.id, { askQuestion: { body: "Clear codes on quantity change?" } });
+		await core.updateTaskFromInput(task.id, { answerQuestion: { index: 1, body: "Keep them with a warning." } });
+		await core.updateTaskFromInput(task.id, { askQuestion: { body: "Which currency first?" } });
+		const harness = createHeadlessHarness();
+		// Popups take focus, and prompts start reading, on the turn after they open.
+		const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
+		/** Opens the W picker on the saved task, picks the row `downPresses` below "Ask a question" and waits for its prompt. */
+		const openPrompt = async (downPresses: number, promptTitle: string) => {
+			const saved = await core.filesystem.loadTask(task.id);
+			if (!saved) throw new Error("Missing saved task");
+			const closed = editTaskQuestions(harness.screen, core, saved);
+			await harness.waitFor(() => harness.getText().includes(`${task.id} · Questions & answers`));
+			await nextTurn();
+			for (let press = 0; press < downPresses; press += 1) harness.typeText("\x1b[B");
+			harness.press("enter");
+			await harness.waitFor(() => harness.getText().includes(promptTitle));
+			await nextTurn();
+			// Wrapped so the caller gets the prompt's pending result instead of waiting for it here.
+			return { closed };
+		};
+		const typeThenEscape = async (text: string) => {
+			harness.typeText(text);
+			await harness.waitFor(() => harness.getText().includes(text));
+			harness.press("escape");
+			await harness.waitFor(() => harness.getText().includes("Discard this unsaved text?"));
+		};
+		try {
+			const ask = await openPrompt(0, `Ask a question on ${task.id}`);
+			await typeThenEscape("Ship to Canada?");
+			harness.typeText("n");
+			await harness.waitFor(() => !harness.getText().includes("Keep editing"));
+			await nextTurn();
+			harness.typeText("\x13");
+			expect((await ask.closed)?.questions?.[2]?.body).toBe("Ship to Canada?");
+
+			const answer = await openPrompt(2, `Answer ${task.id} Q2`);
+			await typeThenEscape("Euro");
+			harness.typeText("y");
+			expect(await answer.closed).toBeNull();
+
+			const promote = await openPrompt(1, "Project decision title");
+			harness.press("escape");
+			expect(await promote.closed).toBeNull();
+			expect(harness.getText()).not.toContain("Keep editing");
+
+			const questions = (await core.filesystem.loadTask(task.id))?.questions ?? [];
+			expect(questions.map((question) => [question.body, question.answer?.body])).toEqual([
+				["Clear codes on quantity change?", "Keep them with a warning."],
+				["Which currency first?", undefined],
+				["Ship to Canada?", undefined],
+			]);
+			expect(await core.filesystem.listDecisions()).toHaveLength(0);
+		} finally {
+			harness.destroy();
+		}
+	});
+
+	it("releases destroyed input targets when a live edit replaces the task list", async () => {
+		const { task } = await core.createTaskFromInput({ title: "First title" });
+		const editor = new Core(testDir);
+		const harness = createHeadlessHarness();
+		const screen = harness.screen as ScreenInterface & {
+			clickable: Array<{ destroyed?: boolean }>;
+			keyable: Array<{ destroyed?: boolean }>;
+		};
+		const shell = runBacklogTuiShell({ core, initialTab: "tasks", screen, exitOnQuit: false });
+		try {
+			await harness.waitFor(() => harness.getText().includes("First title"));
+			await editor.editTask(task.id, { title: "New title" }, false);
+			await harness.waitFor(() => harness.getText().includes("New title"));
+			expect(screen.clickable.some((target) => target.destroyed)).toBe(false);
+			expect(screen.keyable.some((target) => target.destroyed)).toBe(false);
+		} finally {
+			harness.typeText("q");
+			await shell;
+			harness.destroy();
+		}
+	});
+
+	it("counts every task and respects manual sibling order at each level of a board column", async () => {
+		const { task: parent } = await core.createTaskFromInput({ title: "Checkout" });
+		const { task: later } = await core.createTaskFromInput({
+			title: "Receipt",
+			parentTaskId: parent.id,
+			ordinal: 2000,
+		});
+		await core.createTaskFromInput({ title: "Payment", parentTaskId: parent.id, ordinal: 1000 });
+		await core.createTaskFromInput({ title: "Email", parentTaskId: later.id });
+		const harness = createHeadlessHarness();
+		const shell = runBacklogTuiShell({ core, initialTab: "kanban", screen: harness.screen, exitOnQuit: false });
+		try {
+			await harness.waitFor(() => harness.getText().includes("Receipt"));
+			const board = harness.getText();
+			expect(board.match(/Checkout|Payment|Receipt|Email/g)).toEqual(["Checkout", "Payment", "Receipt", "Email"]);
+			expect(board).toContain("To Do (4)");
+		} finally {
+			harness.typeText("q");
+			await shell;
+			harness.destroy();
+		}
+	});
+
+	it("keeps subtask IDs and titles visible in the list and on the board at 80 columns", async () => {
+		const parent = await core.createTaskFromInput({
+			title: "Totals",
+			status: "In Progress",
+			type: "feature",
+			priority: "high",
+			acceptanceCriteria: [{ text: "Sum items" }],
+		});
+		const child = await core.createTaskFromInput({
+			title: "Badge",
+			parentTaskId: parent.task.id,
+			status: "To Do",
+			type: "enhancement",
+			dueDate: "2027-01-05",
+		});
+		const harness = createHeadlessHarness(80, 24);
+		const shell = runBacklogTuiShell({ core, initialTab: "tasks", screen: harness.screen, exitOnQuit: false });
+		try {
+			await harness.waitFor(() => harness.getText().includes("[W]Questions"));
+			const rows = harness
+				.getLines()
+				.map((line) => line.slice(0, 32))
+				.join("\n");
+			expect(rows).toContain(`${child.task.id} - Badge`);
+			expect(rows).toContain(`${parent.task.id} ↑ Totals`);
+			expect(rows).toContain("0/1");
+			expect(harness.getText()).not.toContain("[Shift+D]");
+			harness.typeText("2");
+			await harness.waitFor(() => harness.isTopTabActive("[2]Kanban") && harness.getText().includes(child.task.id));
+			expect(harness.getText()).toContain(`${child.task.id} - Badge`);
+			expect(harness.getText()).toContain(`${parent.task.id} - Totals`);
+			harness.typeText("q");
+			await shell;
+		} finally {
+			harness.destroy();
+		}
+	});
+
+	it.each(["tasks", "kanban"] as const)(
+		"keeps %s search editable when the filters wrap on resize",
+		async (initialTab) => {
+			await core.createTaskFromInput({ title: "Cart", status: "To Do" });
+			const harness = createHeadlessHarness(110, 30);
+			const shell = runBacklogTuiShell({ core, initialTab, screen: harness.screen, exitOnQuit: false });
+			try {
+				await harness.waitFor(() => harness.getText().includes("Cart"));
+				harness.typeText("/");
+				await harness.waitFor(() => harness.getText().includes("(Live search)"));
+				harness.typeText("cat");
+				await harness.waitFor(() => harness.getText().includes("Search: cat"));
+				harness.resizeWidth(80);
+				expect(harness.getText()).toContain("Priority:");
+				harness.typeText("\x1b[D");
+				harness.typeText("r");
+				await harness.waitFor(() => harness.getText().includes("Search: cart"));
+				harness.typeText("\x7f");
+				await harness.waitFor(() => harness.getText().includes("Search: cat"));
+				harness.typeText("r");
+				harness.resizeWidth(64);
+				harness.typeText("\x1b[C");
+				harness.typeText("s");
+				await harness.waitFor(() => harness.getText().includes("Search: carts"));
+				harness.typeText("\x1b[C");
+				await harness.waitFor(() => harness.getText().includes("Open Picker"));
+				harness.press("escape");
+				harness.typeText("/");
+				await harness.waitFor(() => harness.getText().includes("(Live search)"));
+				harness.press("enter");
+				await harness.waitFor(() => !harness.getText().includes("(Live search)"));
+				harness.typeText("q");
+				await shell;
+			} finally {
+				harness.destroy();
+			}
+		},
+	);
+
+	// Below 123 columns the top bar has no [?], so the footer is where an 80-column terminal shows the help key.
+	it("lists [?]Help in every tab's footer at 80x24 and opens the keyboard shortcuts with ?", async () => {
+		await core.createTaskFromInput({ title: "Find the shortcuts", status: "To Do" });
+		const harness = createHeadlessHarness(80, 24);
+		const shell = runBacklogTuiShell({ core, initialTab: "overview", screen: harness.screen, exitOnQuit: false });
+		try {
+			for (const [index, tab] of TUI_TABS.entries()) {
+				harness.typeText(String(index + 1));
+				await harness.waitFor(
+					() => harness.isTopTabActive(`[${index + 1}]${tab.shortLabel}`) && harness.getText().includes("[?]Help"),
+					10000,
+				);
+				harness.typeText("?");
+				await harness.waitFor(() => harness.getText().includes("Keyboard Shortcuts"));
+				harness.press("escape");
+				await harness.waitFor(() => !harness.getText().includes("Keyboard Shortcuts"));
+			}
+		} finally {
+			harness.typeText("q");
+			await shell;
+			harness.destroy();
+		}
+	});
+
+	it("follows Git moves in task architecture without changing the saved task", async () => {
+		const config = await core.fs.loadConfig();
+		if (!config) throw new Error("Missing test config");
+		await core.fs.saveConfig({ ...config, filesystemOnly: false, remoteOperations: false });
+		await $`git init -b main`.cwd(testDir).quiet();
+		await Bun.write(join(testDir, "src/old cart.ts"), "export const cart = 1;");
+		await Bun.write(join(testDir, "inventory"), "export const items = [];");
+		await Bun.write(join(testDir, "src/old.ts"), "export const retired = true;");
+		await Bun.write(join(testDir, "src/link.ts"), "export const link = true;");
+		await Bun.write(join(testDir, "src/list.ts"), "export const archive = true;");
+		await $`git add src inventory`.cwd(testDir).quiet();
+		await $`git commit -m initial`.cwd(testDir).quiet();
+		const { filePath } = await core.createTaskFromInput({
+			title: "Edit cart",
+			modifiedFiles: ["src/old cart.ts", "src/old.ts", "src/link.ts"],
+			references: ["inventory"],
+		});
+		if (!filePath) throw new Error("Missing saved task");
+		const original = await Bun.file(filePath).text();
+		await $`git mv "src/old cart.ts" src/checkout.ts`.cwd(testDir).quiet();
+		await $`git mv src/link.ts src/destination.ts`.cwd(testDir).quiet();
+		// The previous list moved before inventory arrived at that path.
+		await $`git mv src/list.ts src/archive.ts`.cwd(testDir).quiet();
+		await $`git commit -m moved`.cwd(testDir).quiet();
+		await $`git rm src/old.ts src/destination.ts`.cwd(testDir).quiet();
+		await $`git commit -m removed`.cwd(testDir).quiet();
+		// Neither a reused source nor a reused destination identifies the original code.
+		await Bun.write(join(testDir, "src/destination.ts"), "export const different = true;");
+		await Bun.write(join(testDir, "src/old.ts"), "export const replacement = true;");
+		await $`git add src`.cwd(testDir).quiet();
+		await $`git commit -m unrelated`.cwd(testDir).quiet();
+		await mkdir(join(testDir, "other"));
+		await $`git mv src/old.ts other/old.ts`.cwd(testDir).quiet();
+		await $`git mv src/checkout.ts src/basket.ts`.cwd(testDir).quiet();
+		await $`git mv inventory src/list.ts`.cwd(testDir).quiet();
+		const directory = join(testDir, "groma");
+		await Bun.write(join(directory, "index.md"), "# Shop");
+		for (const [id, file] of [
+			["cart", "src/basket.ts"],
+			["items", "src/list.ts"],
+			["other", "other/old.ts"],
+			["replacement", "src/destination.ts"],
+		]) {
+			await Bun.write(
+				join(directory, "systems/shop/components", `${id}.md`),
+				`---\ntype: C4 Component\ntitle: Shop ${id}\ngroma:\n  id: ${id}\n  code:\n    - file: ${file}\n---\n`,
+			);
+		}
+
+		const harness = createHeadlessHarness();
+		const shell = runBacklogTuiShell({ core, initialTab: "tasks", screen: harness.screen, exitOnQuit: false });
+		try {
+			await harness.waitFor(() => harness.getText().includes("Ctrl+G"));
+			harness.typeText("\x07");
+			await harness.waitFor(() => /Shop cart|No saved architecture/.test(harness.getText()));
+			expect(harness.getText()).toContain("Shop cart");
+			expect(harness.getText()).toContain("src/basket.ts");
+			expect(harness.getText()).toContain("Shop items");
+			expect(harness.getText()).not.toContain("Shop other");
+			expect(harness.getText()).not.toContain("Shop replacement");
+			harness.press("escape");
+			await harness.waitFor(() => harness.getText().includes("Ctrl+G"));
+			harness.typeText("q");
+			await shell;
+			expect(await Bun.file(filePath).text()).toBe(original);
+		} finally {
+			harness.destroy();
+		}
+	});
+
+	it("reads the selected task's saved architecture from Tasks and Kanban and returns to the same details", async () => {
+		const directory = join(testDir, ".groma");
+		const components = join(directory, "systems/web/containers/site/components");
+		await mkdir(components, { recursive: true });
+		await writeFile(join(directory, "index.md"), "# Web");
+		await writeFile(
+			join(components, "wishlist.md"),
+			"---\ntype: C4 Component\ntitle: Wish list drawer\nstatus: draft\ngroma:\n  id: wishlist\n---\nSaves items across visits.",
+		);
+		await writeFile(
+			join(components, "shell.md"),
+			"---\ntype: C4 Component\ntitle: Storefront shell\ngroma:\n  id: shell\n  code:\n    - file: src/App.tsx\n    - file: src/App.tsx\n---\n",
+		);
+		await mkdir(join(directory, "flows"));
+		await writeFile(
+			join(directory, "flows/save-for-later.md"),
+			'---\ntype: Groma Flow\ntitle: Save for later\ngroma:\n  id: save-for-later\n---\n\n## Steps\n\n| From | To | Action |\n| --- | --- | --- |\n| [Shopper](../../commerce/storefront-web/groma/actors/shopper.md "shopper") | [Wish list drawer](../systems/web/containers/site/components/wishlist.md "wishlist") | Keep a product |\n',
+		);
+		await core.createTaskFromInput({
+			title: "Save products",
+			description: "Keep the basket open",
+			status: "To Do",
+			references: ["wishlist", "src/App.tsx", "https://example.com", "save-for-later"],
+		});
+		const harness = createHeadlessHarness();
+		const shell = runBacklogTuiShell({ core, initialTab: "tasks", screen: harness.screen, exitOnQuit: false });
+		try {
+			await harness.waitFor(() => harness.getText().includes("Keep the basket open"));
+			expect(harness.getText()).toContain("Ctrl+G");
+			harness.typeText("\x07");
+			await harness.waitFor(() => harness.getText().includes("Saves items across visits"));
+			expect(harness.getText()).toContain("Wish list drawer");
+			expect(harness.getText().match(/Storefront shell/g)).toHaveLength(1);
+			expect(harness.getText()).toContain("▍ Save for later");
+			expect(harness.getText()).toMatch(/flow · +save-for-later/);
+			expect(harness.getText()).toContain("Keep a product");
+			expect(harness.getText()).not.toContain("[Shopper](");
+			// The flow's own Steps heading sits under its title, not beside it.
+			expect(harness.getText()).toMatch(/\n\s*│ Steps/);
+			harness.press("escape");
+			await harness.waitFor(() => harness.getText().includes("https://example.com"));
+			harness.typeText("2");
+			await harness.waitFor(() => harness.isTopTabActive("[2]Kanban") && harness.getText().includes("Save products"));
+			harness.press("enter");
+			await harness.waitFor(() => harness.getText().includes("Keep the basket open"));
+			const row = harness.getLines().findIndex((line) => line.includes("Ctrl+G"));
+			expect(row).toBeGreaterThan(0);
+			harness.click(harness.getLine(row).indexOf("Ctrl+G") + 1, row);
+			await harness.waitFor(() => harness.getText().includes("Wish list drawer"));
+			const closeRow = harness.getLines().findIndex((line) => line.includes("[Esc]Close"));
+			harness.click(harness.getLine(closeRow).indexOf("[Esc]Close") + 1, closeRow);
+			await harness.waitFor(() => harness.getText().includes("Keep the basket open"));
+			harness.typeText("\x07");
+			await harness.waitFor(() => harness.getText().includes("Wish list drawer"));
+			harness.press("escape");
+			await harness.waitFor(() => harness.getText().includes("Keep the basket open"));
+			harness.press("escape");
+			await harness.waitFor(() => !harness.getText().includes("[Esc]Close"));
+			harness.typeText("q");
+			await shell;
+		} finally {
+			harness.destroy();
+		}
+	});
+
+	it.each(["tasks", "kanban"] as const)(
+		"traces both sides of a dependency in %s without changing task status",
+		async (initialTab) => {
+			const first = await core.createTaskFromInput({ title: "Design API", status: "In Progress" });
+			const next = await core.createTaskFromInput({ title: "Publish API", dependencies: [first.task.id] });
+			const harness = createHeadlessHarness(95, 28);
+			const shell = runBacklogTuiShell({ core, initialTab, screen: harness.screen, exitOnQuit: false });
+			try {
+				await harness.waitFor(() => harness.getText().includes("[V]Flow"));
+				harness.typeText("v");
+				await harness.waitFor(() => harness.getText().includes(`Unlocks ${next.task.id}`));
+				expect(harness.getText()).toContain("1 step away");
+				harness.typeText("j");
+				await harness.waitFor(() => harness.getText().includes(`Needs ${first.task.id}`));
+				harness.press("escape");
+				await harness.waitFor(() => !harness.getText().includes("Task Flow"));
+				harness.typeText("q");
+				await shell;
+				expect((await core.loadTaskById(first.task.id))?.status).toBe("In Progress");
+			} finally {
+				harness.destroy();
+			}
+		},
+	);
+
+	it("keeps list shortcuts on the filtered task while inspecting an outside Flow blocker", async () => {
+		const first = await core.createTaskFromInput({ title: "Prepare", description: "Outside prerequisite" });
+		const next = await core.createTaskFromInput({ title: "Ship", dependencies: [first.task.id] });
+		const harness = createHeadlessHarness(95, 28);
+		const shell = runBacklogTuiShell({
+			core,
+			initialTab: "tasks",
+			filter: { searchQuery: "Ship" },
+			screen: harness.screen,
+			exitOnQuit: false,
+		});
+		try {
+			await harness.waitFor(() => harness.getText().includes("[V]Flow"));
+			harness.typeText("v");
+			await harness.waitFor(() => harness.getText().includes("[outside filter]"));
+			harness.press("enter");
+			await harness.waitFor(() => harness.getText().includes("Outside prerequisite"));
+			harness.typeText("a");
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			harness.screen.render();
+			expect(harness.getText()).not.toContain("Archive Task");
+			harness.press("escape");
+			await harness.waitFor(() => !harness.getText().includes("Outside prerequisite"));
+			harness.typeText("a");
+			await harness.waitFor(() => harness.getText().includes(`Archive ${next.task.id}?`));
+			harness.typeText("n");
+			await harness.waitFor(() => !harness.getText().includes("Archive Task"));
+			harness.typeText("q");
+			await shell;
+		} finally {
+			harness.destroy();
+		}
+	});
+
+	it.each(["tasks", "kanban"] as const)(
+		"keeps the feedback filter clickable without offering task actions on an empty %s view",
+		async (initialTab) => {
+			const { task } = await core.createTaskFromInput({ title: "Check cart", status: "To Do" });
+			const harness = createHeadlessHarness(80, 24);
+			const shell = runBacklogTuiShell({ core, initialTab, screen: harness.screen, exitOnQuit: false });
+			try {
+				await harness.waitFor(() => harness.getText().includes("Check cart"));
+				harness.typeText("u");
+				await harness.waitFor(() => !harness.getText().includes("Check cart"));
+				const taskActions = /\[(?:E|W|C|A|Y|M|Enter)\]/;
+				expect(harness.getText()).not.toMatch(taskActions);
+
+				const switchingToTasks = initialTab === "kanban";
+				harness.typeText(switchingToTasks ? "3" : "2");
+				const feedbackKey = switchingToTasks ? "[U]" : "/U]";
+				await harness.waitFor(() => harness.getText().includes(feedbackKey));
+				expect(harness.getText()).not.toMatch(taskActions);
+				harness.resizeWidth(64);
+				const row = harness.getLines().findIndex((line) => line.includes(feedbackKey));
+				expect(row).toBeGreaterThan(0);
+				harness.click(harness.getLine(row).indexOf(feedbackKey) + 1, row);
+				await harness.waitFor(() => harness.getText().includes(task.id));
+				expect(harness.getText()).toContain("[E]Edit");
+				harness.typeText("q");
+				await shell;
+			} finally {
+				harness.destroy();
+			}
+		},
+	);
+
+	it("opens the filter named by the clicked key and keeps the last shortcuts visible after resize", async () => {
+		await core.createTaskFromInput({ title: "Check footer", status: "To Do", labels: ["design"] });
+		const harness = createHeadlessHarness(110, 30);
+		const shell = runBacklogTuiShell({ core, initialTab: "kanban", screen: harness.screen, exitOnQuit: false });
+		try {
+			await harness.waitFor(() => harness.getText().includes("Check footer"));
+			const row = harness.getLines().findIndex((line) => line.includes("/F/"));
+			expect(row).toBeGreaterThan(0);
+			harness.click(harness.getLine(row).indexOf("/F/") + 1, row);
+			await harness.waitFor(() => harness.getText().includes("Filter ") && harness.getText().includes("[Esc]Close"));
+			expect(harness.getText()).toContain("Label Filter");
+			harness.press("escape");
+			await harness.waitFor(() => harness.getText().includes("Open Picker"));
+			harness.press("escape");
+			harness.resizeWidth(64);
+			expect(harness.getLine(29)).toContain("[q]Quit");
+			harness.click(harness.getLine(29).indexOf("[q]") + 1, 29);
+			await shell;
+		} finally {
+			harness.destroy();
+		}
+	});
+
+	it("scrolls the Kanban column under the wheel without opening a task until Enter or a click", async () => {
+		await core.createTaskFromInput({ title: "Initially selected", status: "To Do" });
+		const first = await core.createTaskFromInput({
+			title: "First card",
+			description: "First details",
+			status: "In Progress",
+		});
+		const last = await core.createTaskFromInput({
+			title: "Last card",
+			description: "Last details",
+			status: "In Progress",
+		});
+		const harness = createHeadlessHarness();
+		const shell = runBacklogTuiShell({ core, initialTab: "kanban", screen: harness.screen, exitOnQuit: false });
+		try {
+			await harness.waitFor(() => harness.getText().includes(last.task.id));
+			const firstRow = harness.getLines().findIndex((line) => line.includes(first.task.id));
+			const lastRow = harness.getLines().findIndex((line) => line.includes(last.task.id));
+			const col = harness.getLine(firstRow).indexOf(first.task.id);
+
+			harness.wheel(col, firstRow, "down");
+			await harness.waitFor(() => harness.hasCellPillBg(col, lastRow));
+			expect(harness.getText()).not.toContain("[Esc]Close");
+			harness.press("enter");
+			await harness.waitFor(() => harness.getText().includes("Last details"));
+			harness.press("escape");
+			await harness.waitFor(() => !harness.getText().includes("[Esc]Close"));
+
+			harness.wheel(col, firstRow, "up");
+			await harness.waitFor(() => harness.hasCellPillBg(col, firstRow));
+			expect(harness.getText()).not.toContain("[Esc]Close");
+			harness.click(col, firstRow);
+			await harness.waitFor(() => harness.getText().includes("First details"));
+			harness.press("escape");
+			await harness.waitFor(() => !harness.getText().includes("[Esc]Close"));
+			harness.typeText("q");
+			await shell;
+		} finally {
+			harness.destroy();
+		}
+	});
+
+	it("previews a move to another column's first row before a click can confirm it", async () => {
+		const moving = await core.createTaskFromInput({ title: "Moving", status: "To Do" });
+		await core.createTaskFromInput({ title: "Neighbor", status: "To Do" });
+		const target = await core.createTaskFromInput({ title: "Destination", status: "In Progress" });
+		const harness = createHeadlessHarness();
+		const shell = runBacklogTuiShell({ core, initialTab: "kanban", screen: harness.screen, exitOnQuit: false });
+		try {
+			await harness.waitFor(() => harness.getText().includes(target.task.id));
+			harness.typeText("m");
+			await harness.waitFor(() => harness.getText().includes("MOVE MODE"));
+			const row = harness.getLines().findIndex((line) => line.includes(moving.task.id));
+			const targetCol = harness.getLine(row).indexOf(target.task.id);
+
+			harness.wheel(harness.getLine(row).indexOf(moving.task.id), row, "down");
+			await harness.waitFor(() => harness.getLine(row + 1).includes(moving.task.id));
+			harness.click(targetCol, row);
+			await harness.waitFor(() => harness.getLine(row).indexOf(moving.task.id) >= targetCol);
+			expect(harness.getText()).toContain("MOVE MODE");
+			expect((await core.filesystem.loadTask(moving.task.id))?.status).toBe("To Do");
+
+			harness.click(targetCol, row);
+			await harness.waitFor(() => !harness.getText().includes("MOVE MODE"));
+			expect((await core.filesystem.loadTask(moving.task.id))?.status).toBe("In Progress");
+			harness.typeText("q");
+			await shell;
 		} finally {
 			harness.destroy();
 		}
@@ -328,22 +1251,24 @@ describe("Backlog TUI 2.0 9-tab shell, mouse parity, and terminal-adaptive theme
 		});
 
 		try {
-			await harness.waitFor(() => harness.getLine(0).includes("[2 Kanban]"));
+			await harness.waitFor(() => harness.isTopTabActive("[2]Kanban"));
 			await harness.waitFor(() => harness.getText().includes(second.task.id));
 
-			// Single-click the UNSELECTED second task card on Kanban -> detail popup opens immediately
+			// Single-click the UNSELECTED second task card on Kanban -> detail popup opens immediately with [Esc]Close
 			const secondCardRow = harness.getLines().findIndex((line) => line.includes(second.task.id));
 			expect(secondCardRow).toBeGreaterThan(0);
 			const secondCardCol = harness.getLine(secondCardRow).indexOf(second.task.id);
 			harness.click(secondCardCol + 2, secondCardRow);
 			await harness.waitFor(
-				() => harness.getText().includes("Second card detailed body") && harness.getText().includes("✕ Close"),
+				() => harness.getText().includes("Second card detailed body") && harness.getText().includes("[Esc]Close"),
 			);
+			expect(harness.getText()).not.toContain("✕ Close");
+			expect(harness.getText()).not.toContain("Ctrl+G");
 
-			// Single-click [✕ Close] badge on the popup border -> popup closes
-			const closeRow = harness.getLines().findIndex((line) => line.includes("✕ Close"));
+			// Single-click [Esc]Close badge on the popup border -> popup closes
+			const closeRow = harness.getLines().findIndex((line) => line.includes("[Esc]Close"));
 			expect(closeRow).toBeGreaterThan(0);
-			const closeCol = harness.getLine(closeRow).indexOf("✕ Close");
+			const closeCol = harness.getLine(closeRow).indexOf("[Esc]Close");
 			harness.click(closeCol + 2, closeRow);
 			await harness.waitFor(() => !harness.getText().includes("Second card detailed body"));
 
@@ -360,20 +1285,33 @@ describe("Backlog TUI 2.0 9-tab shell, mouse parity, and terminal-adaptive theme
 			await harness.waitFor(() => harness.getText().includes("(Live search)"));
 			harness.typeText("941");
 			await Bun.sleep(40);
-			expect(harness.getLine(0)).toContain("[2 Kanban]");
+			expect(harness.isTopTabActive("[2]Kanban")).toBe(true);
 			harness.press("escape");
 			await harness.waitFor(() => !harness.getText().includes("(Live search)"));
 
-			// Click [Ctrl+P] while on Kanban and type letters that match Kanban shortcuts (s, e, t, i, n)
+			// Click [Ctrl+P] while on Kanban, type letters matching Kanban shortcuts (s, e, t, i, n), then click [Esc]Close
 			const palettePillCol = harness.getLine(0).indexOf("[Ctrl+P]");
 			expect(palettePillCol).toBeGreaterThan(0);
+			harness.click(palettePillCol + 2, 0);
+			await harness.waitFor(
+				() => harness.getText().includes("Command Palette") && harness.getText().includes("[Esc]Close"),
+			);
+			harness.typeText("settings");
+			await harness.waitFor(() => harness.getText().includes("Go to Settings"));
+			expect(harness.getText()).toContain("Filters");
+			const paletteCloseRow = harness.getLines().findIndex((line) => line.includes("[Esc]Close"));
+			expect(paletteCloseRow).toBeGreaterThan(0);
+			harness.click(harness.getLine(paletteCloseRow).indexOf("[Esc]Close") + 2, paletteCloseRow);
+			await harness.waitFor(() => !harness.getText().includes("Command Palette"));
+			expect(harness.isTopTabActive("[2]Kanban")).toBe(true);
+
+			// Re-open [Ctrl+P], filter "settings", and press Enter to jump to [9]Settings
 			harness.click(palettePillCol + 2, 0);
 			await harness.waitFor(() => harness.getText().includes("Command Palette"));
 			harness.typeText("settings");
 			await harness.waitFor(() => harness.getText().includes("Go to Settings"));
-			expect(harness.getLine(0)).toContain("[2 Kanban]");
 			harness.press("enter");
-			await harness.waitFor(() => harness.getLine(0).includes("[9 Settings]"));
+			await harness.waitFor(() => harness.isTopTabActive("[9]Settings"));
 
 			// Press q to exit from Settings
 			harness.typeText("q");
@@ -389,6 +1327,15 @@ describe("Backlog TUI 2.0 9-tab shell, mouse parity, and terminal-adaptive theme
 			status: "In Progress",
 		});
 
+		// Hold the initial Overview read open until the user has left the tab.
+		const overviewStarted = Promise.withResolvers<void>();
+		const finishOverview = Promise.withResolvers<void>();
+		const listDecisions = core.filesystem.listDecisions.bind(core.filesystem);
+		core.filesystem.listDecisions = async (...args) => {
+			overviewStarted.resolve();
+			await finishOverview.promise;
+			return listDecisions(...args);
+		};
 		const realLoader = core.loadAllTasksForStatistics.bind(core);
 		let emitBranchProgress = () => {};
 		let releaseStatsLoad = () => {};
@@ -414,15 +1361,17 @@ describe("Backlog TUI 2.0 9-tab shell, mouse parity, and terminal-adaptive theme
 		});
 
 		try {
-			await harness.waitFor(() => harness.getLine(0).includes("[1 Overview]"));
+			await overviewStarted.promise;
+			harness.screen.render();
+			await harness.waitFor(() => harness.isTopTabActive("[1]Overview") && harness.getText().includes("Project Pulse"));
 
-			// Press 8 -> TopNav highlights [8 Statistics] immediately and shows initial loading spinner
+			// Press 8 -> TopNav highlights [8]Statistics immediately and shows initial loading spinner
 			harness.typeText("8");
 			await harness.waitFor(
-				() =>
-					harness.getLine(0).includes("[8 Statistics]") && harness.getText().includes("Loading project statistics..."),
+				() => harness.isTopTabActive("[8]Statistics") && harness.getText().includes("Loading project statistics..."),
 			);
 
+			finishOverview.resolve();
 			// Emit progress update -> loading card updates live
 			emitBranchProgress();
 			await harness.waitFor(() => harness.getText().includes("Scanning branch origin/feature-stats..."));
@@ -436,13 +1385,14 @@ describe("Backlog TUI 2.0 9-tab shell, mouse parity, and terminal-adaptive theme
 					harness.getText().includes("Apollo Studio"),
 			);
 
-			// Pressing 1 on embedded Statistics jumps back to [1 Overview] instead of colliding with sub-tabs
+			// Pressing 1 on embedded Statistics jumps back to [1]Overview instead of colliding with sub-tabs
 			harness.typeText("1");
-			await harness.waitFor(() => harness.getLine(0).includes("[1 Overview]"));
+			await harness.waitFor(() => harness.isTopTabActive("[1]Overview"));
 
 			harness.typeText("q");
 			await shellPromise;
 		} finally {
+			finishOverview.resolve();
 			emitBranchProgress();
 			releaseStatsLoad();
 			harness.destroy();
@@ -510,10 +1460,11 @@ describe("Backlog TUI 2.0 9-tab shell, mouse parity, and terminal-adaptive theme
 			const harness = createHeadlessHarness(148, 38);
 			const shell = runBacklogTuiShell({ core, initialTab: "overview", screen: harness.screen, exitOnQuit: false });
 			try {
-				await harness.waitFor(() => harness.getText().includes("N New Task"));
+				await harness.waitFor(() => harness.getText().includes("[N]New Task"));
 				harness.typeText("n");
 				await harness.waitFor(() => harness.getText().includes("Create task"));
 				await Bun.sleep(30);
+				expect(harness.screen.focused?.type).toBe("textbox");
 				harness.typeText("Sample TUI task");
 				await harness.waitFor(() => harness.getText().includes("Sample TUI task"));
 				const row = harness.getLines().findIndex((line) => line.includes("Create task"));
@@ -521,13 +1472,18 @@ describe("Backlog TUI 2.0 9-tab shell, mouse parity, and terminal-adaptive theme
 				const submit = () => harness.click(col + 2, row);
 				submit();
 				if (withCatalog) {
-					await harness.waitFor(() => harness.getText().includes("Sample project (SMP)"));
+					// The harness can render the choices before the picker receives keyboard focus.
+					const waitForPicker = () =>
+						harness.waitFor(
+							() => harness.screen.focused?.type === "list" && harness.getText().includes("Sample project (SMP)"),
+						);
+					await waitForPicker();
 					harness.press("escape");
 					await harness.waitFor(() => !harness.getText().includes("Choose a board project"));
 					expect(harness.getText()).toContain("Sample TUI task");
 					expect(await core.filesystem.listTasks()).toEqual([]);
 					submit();
-					await harness.waitFor(() => harness.getText().includes("Sample project (SMP)"));
+					await waitForPicker();
 					await core.filesystem.saveConfig({
 						...config,
 						boardProjects: [{ key: "other", name: "Other project", code: "OTH" }],
@@ -538,7 +1494,7 @@ describe("Backlog TUI 2.0 9-tab shell, mouse parity, and terminal-adaptive theme
 					expect(await core.filesystem.listTasks()).toEqual([]);
 					await core.filesystem.saveConfig({ ...config, boardProjects });
 					submit();
-					await harness.waitFor(() => harness.getText().includes("Sample project (SMP)"));
+					await waitForPicker();
 					harness.press("enter");
 				}
 				await harness.waitFor(() => harness.getText().includes("Created TASK-"));
@@ -645,27 +1601,34 @@ describe("Backlog TUI 2.0 9-tab shell, mouse parity, and terminal-adaptive theme
 		});
 
 		try {
-			await harness.waitFor(() => harness.getLine(0).includes("[1 Overview]"));
+			await harness.waitFor(() => harness.isTopTabActive("[1]Overview") && harness.getText().includes("Project Pulse"));
 			// Empty project automatically shows welcome quick-start CLI instructions in the Overview Preview pane
 			await harness.waitFor(
 				() =>
-					harness.getText().includes("0 Intro & Guides") &&
+					harness.getText().includes("[0]Intro & Guides") &&
 					harness.getText().includes("Common CLI Workflow") &&
 					harness.getText().includes("backlog --plain"),
 			);
 
-			// Click [0 Intro & Guides] pill in Overview -> opens Splash & Guides popup with ASCII logo + guide tabs
-			const introRow = harness.getLines().findIndex((line) => line.includes("0 Intro & Guides"));
+			// Click [0]Intro & Guides pill in Overview -> opens Splash & Guides popup with ASCII logo + guide tabs + [Esc]Close
+			const introRow = harness.getLines().findIndex((line) => line.includes("[0]Intro & Guides"));
 			expect(introRow).toBeGreaterThan(0);
-			const introCol = harness.getLine(introRow).indexOf("0 Intro & Guides");
+			const introCol = harness.getLine(introRow).indexOf("[0]Intro & Guides");
+			// Press the shortcut on the first frame that offers it, before another event-loop turn.
+			const guideOpened = Promise.withResolvers<string>();
+			const onRender = () => {
+				const frame = harness.getText();
+				if (!frame.includes("[4]Agent Guides")) return;
+				harness.screen.removeListener?.("render", onRender);
+				guideOpened.resolve(frame);
+			};
+			harness.screen.on("render", onRender);
 			harness.click(introCol + 2, introRow);
-			await harness.waitFor(
-				() =>
-					harness.getText().includes("██████╗") &&
-					harness.getText().includes("1 Quick Start") &&
-					harness.getText().includes("2 Overview Guide") &&
-					harness.getText().includes("4 Agent Guides"),
-			);
+			const firstFrame = await guideOpened.promise;
+			expect(firstFrame).toContain("██████╗");
+			expect(firstFrame).toContain("[Esc]Close");
+			expect(firstFrame).toContain("[1]Quick Start");
+			expect(firstFrame).toContain("[2]Overview Guide");
 
 			// Switch to Agent Guides tab inside popup via key 4
 			harness.typeText("4");
@@ -673,23 +1636,248 @@ describe("Backlog TUI 2.0 9-tab shell, mouse parity, and terminal-adaptive theme
 
 			// Press 0 to toggle Splash & Guides popup closed
 			harness.typeText("0");
-			await harness.waitFor(() => !harness.getText().includes("1 Quick Start"));
+			await harness.waitFor(() => !harness.getText().includes("[1]Quick Start"));
 
-			// Switch to [2 Kanban], press 0 to toggle Splash & Guides popup open, then click [0 Close] pill
+			// Switch to [2]Kanban, press 0 to toggle Splash & Guides popup open, then click [0]Close pill
 			harness.typeText("2");
-			await harness.waitFor(() => harness.getLine(0).includes("[2 Kanban]"));
+			await harness.waitFor(() => harness.isTopTabActive("[2]Kanban"));
 			harness.typeText("0");
-			await harness.waitFor(() => harness.getText().includes("1 Quick Start"));
+			await harness.waitFor(() => harness.getText().includes("[1]Quick Start"));
 
-			const closePillRow = harness.getLines().findIndex((line) => line.includes("0 Close"));
+			const closePillRow = harness.getLines().findIndex((line) => line.includes("[0]Close"));
 			expect(closePillRow).toBeGreaterThan(0);
-			const closePillCol = harness.getLine(closePillRow).indexOf("0 Close");
+			const closePillCol = harness.getLine(closePillRow).indexOf("[0]Close");
 			harness.click(closePillCol + 2, closePillRow);
-			await harness.waitFor(() => !harness.getText().includes("1 Quick Start"));
+			await harness.waitFor(() => !harness.getText().includes("[1]Quick Start"));
 
 			harness.typeText("q");
 			await shellPromise;
 		} finally {
+			harness.destroy();
+		}
+	});
+});
+
+describe("Milestones tab row for tasks without a milestone", () => {
+	let testDir: string;
+	let core: Core;
+
+	beforeEach(async () => {
+		testDir = await mkdtemp(join(tmpdir(), "tui-milestones-"));
+		core = new Core(testDir);
+		await initializeFilesystemTestProject(core, "Apollo Studio");
+	});
+
+	afterEach(async () => {
+		await rm(testDir, { recursive: true, force: true });
+	});
+
+	it("lists the row first only while some task has no milestone, as the browser does", async () => {
+		const milestone = await core.filesystem.createMilestone("Spring Storefront");
+		await core.createTaskFromInput({ title: "Checkout", milestone: milestone.id });
+		const harness = createHeadlessHarness(120, 30);
+		const shell = runBacklogTuiShell({ core, initialTab: "milestones", screen: harness.screen, exitOnQuit: false });
+		try {
+			await harness.waitFor(() => harness.getText().includes("Milestones ("));
+			expect(harness.getText()).not.toContain("Tasks without milestone");
+			expect(harness.getText()).toContain("Milestones (1)");
+			// The details pane shows the selected milestone and its task.
+			expect(harness.getText()).toContain(`${milestone.id} · Spring Storefront`);
+			expect(harness.getText()).toContain("Checkout");
+
+			// A finished task counts too: the browser lists the group whenever it holds any task.
+			await core.createTaskFromInput({ title: "Old receipt", status: "Done" });
+			harness.typeText("3");
+			await harness.waitFor(() => harness.isTopTabActive("[3]Tasks"));
+			harness.typeText("4");
+			await harness.waitFor(() => harness.getText().includes("Milestones (2)"));
+			const text = harness.getText();
+			const noMilestoneRow = text.indexOf("Tasks without milestone (1/1)");
+			expect(noMilestoneRow).toBeGreaterThanOrEqual(0);
+			expect(noMilestoneRow).toBeLessThan(text.indexOf(`${milestone.id} Spring Storefront`));
+			harness.typeText("q");
+			await shell;
+		} finally {
+			harness.destroy();
+		}
+	});
+});
+
+describe("Project tabs at a workspace root ask which project to open", () => {
+	const DOWN = "\x1b[B";
+	let testDir: string;
+	let core: Core;
+
+	beforeEach(async () => {
+		testDir = await mkdtemp(join(tmpdir(), "tui-app-shell-ask-project-"));
+		core = new Core(testDir);
+		await initializeFilesystemTestProject(core, "Apollo Studio");
+		const shopRoot = join(testDir, "shop");
+		await mkdir(shopRoot);
+		const shop = new Core(shopRoot);
+		await initializeFilesystemTestProject(shop, "Shop Web");
+		const { task } = await shop.createTaskFromInput({ title: "Choose the refund window" });
+		await shop.updateTaskFromInput(
+			task.id,
+			{ askQuestion: { body: "Seven or fourteen days?", author: "@agent" } },
+			false,
+			{ includeCrossBranch: false },
+		);
+		await shop.createTaskFromInput({ title: "Render cart summary" });
+		await addConfiguredSubprojects(testDir, ["./shop"]);
+	});
+
+	afterEach(async () => {
+		await rm(testDir, { recursive: true, force: true });
+	});
+
+	// The Switch Project list shows Projects Home, then the workspace root, then Shop Web.
+	const startWorkspaceShell = (initialTab: "overview" | "statistics") => {
+		const harness = createHeadlessHarness(148, 38);
+		const shell = runBacklogTuiShell({
+			core,
+			workspaceRoot: testDir,
+			initialTab,
+			screen: harness.screen,
+			exitOnQuit: false,
+		});
+		return { harness, shell };
+	};
+
+	it("keeps the workspace Overview when the list opened by a key, Tab, a click or the command palette is closed with Esc", async () => {
+		const { harness, shell } = startWorkspaceShell("overview");
+		const clickTopBar = (label: string) => harness.click(harness.getLine(0).indexOf(label) + 2, 0);
+		const goToSettingsFromPalette = async () => {
+			clickTopBar("[Ctrl+P]");
+			await harness.waitFor(() => harness.getText().includes("Command Palette"));
+			harness.typeText("settings");
+			await harness.waitFor(() => harness.getText().includes("Go to Settings"));
+			harness.press("enter");
+		};
+		try {
+			await harness.waitFor(() => harness.isTopTabActive("[1]Overview") && harness.getText().includes("Shop Web"));
+			for (const open of [
+				() => harness.typeText("2"),
+				() => harness.press("tab"),
+				() => clickTopBar("[6]Docs"),
+				goToSettingsFromPalette,
+			]) {
+				await open();
+				await harness.waitFor(() => harness.getText().includes("Switch Project"));
+				harness.press("escape");
+				await harness.waitFor(() => !harness.getText().includes("Switch Project"));
+				expect(harness.isTopTabActive("[1]Overview")).toBe(true);
+				expect(harness.getLine(0)).toContain("Apollo Studio ▾");
+			}
+		} finally {
+			harness.typeText("q");
+			await shell;
+			harness.destroy();
+		}
+	});
+
+	it("opens the requested tab for the project chosen in the list and names it in the top bar", async () => {
+		for (const { key, moves, tab, label, content } of [
+			{ key: "2", moves: 2, tab: "[2]Kanban", label: "Shop Web (shop)", content: "Render cart summary" },
+			{ key: "9", moves: 1, tab: "[9]Settings", label: "Apollo Studio (root)", content: "Apollo Studio" },
+		]) {
+			const { harness, shell } = startWorkspaceShell("overview");
+			try {
+				await harness.waitFor(() => harness.isTopTabActive("[1]Overview") && harness.getText().includes("Shop Web"));
+				harness.typeText(key);
+				await harness.waitFor(() => harness.getText().includes("Switch Project"));
+				harness.typeText(DOWN.repeat(moves));
+				harness.press("enter");
+				await harness.waitFor(() => harness.isTopTabActive(tab) && harness.getLine(0).includes(label));
+				// The top bar names the project too, so look for the content below it.
+				const belowTopBar = harness.getLines().slice(1);
+				expect(belowTopBar.join("\n")).toContain(content);
+			} finally {
+				harness.typeText("q");
+				await shell;
+				harness.destroy();
+			}
+		}
+	});
+
+	it("asks for the project before a workspace Statistics drill-down opens its filtered Tasks", async () => {
+		const { harness, shell } = startWorkspaceShell("statistics");
+		const clickWaitingCard = () => {
+			const row = harness.getLines().findIndex((line) => line.includes("Waiting on You: 1"));
+			harness.click(harness.getLine(row).indexOf("Waiting on You: 1") + 2, row);
+		};
+		try {
+			await harness.waitFor(() => harness.getText().includes("Pulse & Flow"));
+			harness.typeText("]");
+			await harness.waitFor(() => harness.getText().includes("Waiting on You: 1"));
+			clickWaitingCard();
+			await harness.waitFor(() => harness.getText().includes("Switch Project"));
+			harness.press("escape");
+			await harness.waitFor(() => !harness.getText().includes("Switch Project"));
+			expect(harness.isTopTabActive("[8]Statistics")).toBe(true);
+			expect(harness.getLine(0)).toContain("Apollo Studio ▾");
+
+			clickWaitingCard();
+			await harness.waitFor(() => harness.getText().includes("Switch Project"));
+			harness.typeText(DOWN.repeat(2));
+			harness.press("enter");
+			await harness.waitFor(
+				() =>
+					harness.isTopTabActive("[3]Tasks") &&
+					harness.getLine(0).includes("Shop Web (shop)") &&
+					harness.getText().includes("Choose the refund window"),
+			);
+			expect(harness.getText()).not.toContain("Render cart summary");
+		} finally {
+			harness.typeText("q");
+			await shell;
+			harness.destroy();
+		}
+	});
+
+	it("lists [?]Help on the workspace Overview and Statistics at 80x24 and opens the keyboard shortcuts with ?", async () => {
+		const harness = createHeadlessHarness(80, 24);
+		const shell = runBacklogTuiShell({
+			core,
+			workspaceRoot: testDir,
+			initialTab: "overview",
+			screen: harness.screen,
+			exitOnQuit: false,
+		});
+		try {
+			for (const [key, tab] of [
+				["1", "[1]Overview"],
+				["8", "[8]Stats"],
+			] as const) {
+				harness.typeText(key);
+				await harness.waitFor(() => harness.isTopTabActive(tab) && harness.getText().includes("[?]Help"), 10000);
+				harness.typeText("?");
+				await harness.waitFor(() => harness.getText().includes("Keyboard Shortcuts"));
+				harness.press("escape");
+				await harness.waitFor(() => !harness.getText().includes("Keyboard Shortcuts"));
+			}
+		} finally {
+			harness.typeText("q");
+			await shell;
+			harness.destroy();
+		}
+	});
+
+	it("opens the workspace Overview when Projects Home is chosen in the list", async () => {
+		const { harness, shell } = startWorkspaceShell("statistics");
+		try {
+			await harness.waitFor(
+				() => harness.isTopTabActive("[8]Statistics") && harness.getText().includes("Pulse & Flow"),
+			);
+			harness.typeText("2");
+			await harness.waitFor(() => harness.getText().includes("Projects Home"));
+			// Projects Home is the first entry and starts selected at the workspace.
+			harness.press("enter");
+			await harness.waitFor(() => harness.isTopTabActive("[1]Overview"));
+			expect(harness.getLine(0)).toContain("Apollo Studio ▾");
+		} finally {
+			harness.typeText("q");
+			await shell;
 			harness.destroy();
 		}
 	});

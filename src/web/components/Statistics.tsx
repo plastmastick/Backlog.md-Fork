@@ -5,7 +5,7 @@ import type { Task } from "../../types";
 import { isInitialStatus, isTerminalStatus } from "../../utils/terminal-status";
 import { useBrowserAccess } from "../contexts/BrowserAccessContext";
 import { useI18n } from "../contexts/I18nContext";
-import { useLiveProject } from "../contexts/WorkspaceContext";
+import { useCrmVisibility, useLiveProject } from "../contexts/WorkspaceContext";
 import type { BrowserStatistics } from "../lib/api.ts";
 import { APP_PAGES, localizedAppPage } from "../lib/app-pages";
 import { taskLinkLabel } from "../lib/task-links.ts";
@@ -33,8 +33,10 @@ import {
 	SECTION_PAIR,
 	Section,
 	type StatisticsCrossFilter,
+	type StatisticsLinkTarget,
 	type StatisticsRouteScope,
-	statisticsRecordHref,
+	statisticsProposedDecisionsLink,
+	statisticsRecordLink,
 	statisticsTasksHref,
 	WorkloadAndHotspotsTabView,
 } from "./StatisticsSections";
@@ -215,7 +217,8 @@ export default function Statistics({
 }: StatisticsProps) {
 	const { apiClient } = useBrowserAccess();
 	const liveProject = useLiveProject();
-	const supportsStageDurations = liveProject && !workspaceMode;
+	const visibility = useCrmVisibility();
+	const supportsStageDurations = liveProject && !workspaceMode && visibility?.webShowStageDurations !== false;
 	const { t } = useI18n();
 	const [searchParams, setSearchParams] = useSearchParams();
 	const [rawStatistics, setRawStatistics] = useState<BrowserStatistics | null>(null);
@@ -466,14 +469,14 @@ function LiveCard({
 	count,
 	meta,
 	tone = "default",
-	href,
+	link,
 	onClick,
 }: {
 	title: string;
 	count: number;
 	meta: string;
 	tone?: "default" | "accent" | "blocked" | "you";
-	href?: string;
+	link?: StatisticsLinkTarget;
 	onClick?: () => void;
 }) {
 	const countColor =
@@ -496,9 +499,9 @@ function LiveCard({
 	const cardClass =
 		"flex flex-col justify-between rounded-control border border-line bg-surface p-3 text-left transition-colors hover:bg-hover focus-ring";
 
-	if (href) {
+	if (link) {
 		return (
-			<Link to={href} className={cardClass}>
+			<Link {...link} className={cardClass}>
 				{inner}
 			</Link>
 		);
@@ -517,7 +520,7 @@ function CollapsibleDraftsSection({
 	snapshot: StatisticsSnapshot;
 	routeScope: StatisticsRouteScope;
 }) {
-	const { t } = useI18n();
+	const { t, tPlural } = useI18n();
 	const [open, setOpen] = useState(false);
 	const { waiting } = snapshot;
 
@@ -531,11 +534,11 @@ function CollapsibleDraftsSection({
 					className="inline-flex cursor-pointer items-center gap-2 font-medium text-ink hover:underline focus-ring"
 				>
 					<span className="font-mono text-ink-3">{open ? "▾" : "▸"}</span>
-					<span>{t("stats.draftQueue", { count: waiting.draftCount })}</span>
-					<span className="font-mono text-ink-3">{t("stats.oldestDraft", { age: waiting.oldestDraftDays === null ? t("stageDurations.noData") : t("stats.daysShort", { days: waiting.oldestDraftDays }) })}</span>
+					<span>{tPlural(waiting.draftCount, "stats.draftsToTriageOne", "stats.draftsToTriageOther")}</span>
+					<span className="font-mono text-ink-3">{t("stats.oldestDraftAge", { days: waiting.oldestDraftDays })}</span>
 				</button>
 				<Link
-					to={statisticsRecordHref("/drafts", routeScope)}
+					{...statisticsRecordLink("/drafts", routeScope)}
 					className="font-mono text-[11px] text-accent-text hover:underline focus-ring"
 				>
 					{t("stats.openDrafts")}
@@ -566,34 +569,52 @@ function LiveActionCards({
 	routeScope: StatisticsRouteScope;
 	onOpenBottlenecks: () => void;
 }) {
-	const { t } = useI18n();
+	const { t, tPlural } = useI18n();
 	const { summary, waiting, bottlenecks, rigor } = snapshot;
 	const activeStatuses = statuses.filter((s) => !isInitialStatus(s, statuses) && !isTerminalStatus(s, statuses));
 
 	const riskTotal = rigor.collisionPairs.length + bottlenecks.stalledWipTasks.total + summary.overdueCount;
-	const needsYouHref =
+	const needsYouLink =
 		waiting.openQuestionsCount === 0 && waiting.proposedDecisionsCount > 0
-			? statisticsRecordHref("/decisions", routeScope)
-			: statisticsTasksHref({ needsFeedback: "true" }, routeScope);
+			? statisticsProposedDecisionsLink(routeScope)
+			: { to: statisticsTasksHref({ needsFeedback: "true" }, routeScope) };
 
-	const blockedParts = [t("stats.blockedOpenWork", { count: bottlenecks.blockedByWorkCount })];
-	if (bottlenecks.blockedByUnknownCount > 0) blockedParts.push(t("stats.blockedUnknown", { count: bottlenecks.blockedByUnknownCount }));
-	if (bottlenecks.blockedByAbandonedCount > 0) blockedParts.push(t("stats.blockedArchived", { count: bottlenecks.blockedByAbandonedCount }));
+	const blockedParts = [
+		tPlural(bottlenecks.blockedByWorkCount, "stats.blockedByWorkCountOne", "stats.blockedByWorkCountOther"),
+	];
+	if (bottlenecks.blockedByUnknownCount > 0) {
+		blockedParts.push(
+			tPlural(bottlenecks.blockedByUnknownCount, "stats.blockedByUnknownCountOne", "stats.blockedByUnknownCountOther"),
+		);
+	}
+	if (bottlenecks.blockedByAbandonedCount > 0) {
+		blockedParts.push(
+			tPlural(
+				bottlenecks.blockedByAbandonedCount,
+				"stats.blockedByAbandonedCountOne",
+				"stats.blockedByAbandonedCountOther",
+			),
+		);
+	}
 
 	return (
 		<div className="border-b border-line-soft panel-gutter py-4">
 			<div className="mb-2.5 flex items-center justify-between gap-2">
 				<h2 className="section-caption">{t("stats.now")}</h2>
-				<span className="font-mono text-[11px] text-ink-3">{t("stats.liveQueue")}</span>
+				<span className="font-mono text-[11px] text-ink-3">{t("stats.liveBoardQueue")}</span>
 			</div>
 
 			<div className="grid gap-2.5 sm:grid-cols-2 @3xl:grid-cols-4">
 				<LiveCard
 					title={t("stats.waitingOnYou")}
 					count={summary.waitingOnHumanCount}
-					meta={t("stats.waitingSummary", { questions: waiting.openQuestionsCount, decisions: waiting.proposedDecisionsCount })}
+					meta={[
+						tPlural(waiting.openQuestionsCount, "stats.questionCountOne", "stats.questionCountOther"),
+						tPlural(waiting.proposedDecisionsCount, "stats.decisionCountOne", "stats.decisionCountOther"),
+						tPlural(waiting.draftCount, "overview.draftOne", "overview.draftOther"),
+					].join(" · ")}
 					tone={summary.waitingOnHumanCount > 0 ? "you" : "default"}
-					href={needsYouHref}
+					link={needsYouLink}
 				/>
 				<LiveCard
 					title={t("stats.blocked")}
@@ -605,16 +626,25 @@ function LiveActionCards({
 				<LiveCard
 					title={t("stats.executionRisk")}
 					count={riskTotal}
-					meta={t("stats.riskSummary", { collisions: rigor.collisionPairs.length, stalled: bottlenecks.stalledWipTasks.total, overdue: summary.overdueCount })}
+					meta={[
+						tPlural(rigor.collisionPairs.length, "stats.collisionCountOne", "stats.collisionCountOther"),
+						tPlural(bottlenecks.stalledWipTasks.total, "stats.staleWipCountOne", "stats.staleWipCountOther"),
+						tPlural(summary.overdueCount, "stats.overdueCountOne", "stats.overdueCountOther"),
+					].join(" · ")}
 					tone={riskTotal > 0 ? "blocked" : "default"}
-					href={statisticsTasksHref(activeStatuses.length > 0 ? { status: activeStatuses } : { type: "bug" }, routeScope)}
+					link={{
+						to: statisticsTasksHref(activeStatuses.length > 0 ? { status: activeStatuses } : { type: "bug" }, routeScope),
+					}}
 				/>
 				<LiveCard
 					title={t("stats.readyNow")}
 					count={summary.readyCount}
-					meta={t("stats.readySummary", { unassigned: summary.unassignedReadyCount, active: summary.inProgressCount })}
+					meta={[
+						tPlural(summary.unassignedReadyCount, "stats.unassignedCountOne", "stats.unassignedCountOther"),
+						tPlural(summary.inProgressCount, "stats.inProgressCountOne", "stats.inProgressCountOther"),
+					].join(" · ")}
 					tone={summary.readyCount > 0 ? "accent" : "default"}
-					href={statisticsTasksHref({ ready: "true" }, routeScope)}
+					link={{ to: statisticsTasksHref({ ready: "true" }, routeScope) }}
 				/>
 			</div>
 

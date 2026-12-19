@@ -1,13 +1,12 @@
 import { type ReactNode, useMemo } from "react";
 import { useLocation } from "react-router-dom";
 import { DECISION_SECTION_KEYS } from "../../markdown/structured-sections";
-import { formatSourceQuestion } from "../../utils/decision-source-question";
+import { formatSourceQuestion, questionOwner } from "../../utils/decision-source-question";
 import { useBrowserAccess } from "../contexts/BrowserAccessContext";
 import { useI18n } from "../contexts/I18nContext";
 import type { TranslationKey } from "../i18n";
 import type { DecisionWithDetail } from "../lib/api";
-import { projectPageBase } from "../lib/workspace";
-import { createUrlPath } from "../utils/urlHelpers";
+import { recordTaskHref } from "../lib/task-links";
 import { ReplacementDecisionLink } from "./DecisionStatus";
 import { ArchivedLabel } from "./RecordArchive";
 import { RecordBacklinksSection, RecordProperties, RecordReader } from "./RecordPage";
@@ -20,6 +19,7 @@ interface DecisionPageLayoutProps {
 	dateFormat?: string;
 	/** The breadcrumb row's buttons: Edit, Open in editor and More actions, or Cancel and Save while editing. */
 	actions?: ReactNode;
+	reviewActions?: ReactNode;
 	/** The heading while reading, the field while editing. */
 	title: ReactNode;
 	/** The value of the Status property: the Status control, or the badge alone when the decision cannot change. */
@@ -38,6 +38,7 @@ export default function DecisionPageLayout({
 	record,
 	dateFormat,
 	actions,
+	reviewActions,
 	title,
 	status,
 	outlineKey,
@@ -65,10 +66,13 @@ export default function DecisionPageLayout({
 		>
 			{title}
 			{record && (
-				<div className="record-meta">
-					<span>{record.id}</span>
-					<StoredDate value={record.date} dateFormat={dateFormat} />
-					{record.archived && <ArchivedLabel />}
+				<div className="flex flex-wrap items-center gap-3">
+					<div className="record-meta">
+						<span>{record.id}</span>
+						<StoredDate value={record.date} dateFormat={dateFormat} />
+						{record.archived && <ArchivedLabel />}
+					</div>
+					{reviewActions}
 				</div>
 			)}
 			{children}
@@ -82,7 +86,7 @@ function DecisionProperties({
 	status,
 	dateFormat,
 }: Pick<DecisionPageLayoutProps, "record" | "status" | "dateFormat">) {
-	const { sections, workspaceRecords } = useBrowserAccess();
+	const { sections, workspaceRecords, projectId } = useBrowserAccess();
 	const { t } = useI18n();
 	const location = useLocation();
 	const statusProperty = (
@@ -94,6 +98,7 @@ function DecisionProperties({
 	if (!record) return <RecordProperties>{statusProperty}</RecordProperties>;
 
 	const source = record.sourceQuestion;
+	const origin = questionOwner(record) ?? (workspaceRecords ? projectId ?? "." : undefined);
 	return (
 		<RecordProperties>
 			{statusProperty}
@@ -103,22 +108,22 @@ function DecisionProperties({
 			</dd>
 			<dt>{t("common.updated")}</dt>
 			<dd>{record.updatedDate ? <StoredDate value={record.updatedDate} dateFormat={dateFormat} /> : t("common.never")}</dd>
-			{source && sections.tasks && (
+			{source && !origin && sections.tasks && (
 				<SourceQuestionProperty
 					key={`${record.id}/${formatSourceQuestion(source)}`}
 					source={source}
 					decisionId={record.id}
 				/>
 			)}
-			{workspaceRecords && record.sourceProject && source && (
+			{origin && source && (
 				<>
 					<dt>{t("decisions.sourceQuestion")}</dt>
 					<dd>
 						<a
-							href={`${projectPageBase(record.sourceProject)}${createUrlPath("/tasks", source.taskId, "")}#q${source.index}`}
+							href={`${recordTaskHref({id: source.taskId, title: ""}, origin, projectId)}#q${source.index}`}
 							className="rounded text-accent-text underline-offset-2 hover:underline focus-ring"
 						>
-							{record.sourceProject}/{formatSourceQuestion(source)}
+							{formatSourceQuestion({ ...source, projectId: origin })}
 						</a>
 					</dd>
 				</>

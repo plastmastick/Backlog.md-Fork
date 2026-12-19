@@ -1,12 +1,16 @@
 import { join } from "node:path";
 import blessed, { box, list, markdownview } from "neo-neo-bblessed";
 import { resolveDocumentCapabilities } from "../../core/record-lifecycle.ts";
+import { documentBodyForDisplay } from "../../markdown/document-title.ts";
 import type { Document } from "../../types/index.ts";
 import { copyToClipboard } from "../../utils/clipboard.ts";
+import { documentNotFoundMessage } from "../../utils/document-id.ts";
 import { ActionBar, createInlineActionStrip, type InlineActionPill } from "../components/action-bar.ts";
 import { openConfirmPopup } from "../components/confirm-popup.ts";
 import { openMultiSelectFilterPopup } from "../components/filter-popup.ts";
 import { openTextPromptPopup } from "../components/text-prompt-popup.ts";
+import { formatShellKeyHints } from "../footer-content.ts";
+import { formatDeletionNotice } from "../task-lifecycle.ts";
 import { getTuiTheme, ROUNDED_BORDER, tuiFg } from "../theme.ts";
 import { addScrollKeys, type BoxInterface, type ListInterface, type MarkdownViewInterface } from "../tui.ts";
 import { createScopedKeyBinder, type MountedTabController, type ShellTabContext } from "./view-types.ts";
@@ -28,7 +32,7 @@ function formatDocMarkdown(doc: Document): string {
 		...(doc.labels?.length ? [`Labels: ${doc.labels.join(", ")}`] : []),
 		...(doc.archived ? ["State: Archived"] : []),
 	];
-	const body = doc.rawContent?.trim() || "*Empty document.*";
+	const body = documentBodyForDisplay(doc).trimEnd() || "*Empty document.*";
 	return `# ${doc.title}\n\n${meta.join(" · ")}\n\n---\n\n${body}`;
 }
 
@@ -116,7 +120,7 @@ export async function mountDocsTab(
 		},
 	});
 	actionBar.setContent(
-		` ${tuiFg("[Tab]", theme.accentText)} Next Tab | ${tuiFg("[V]", theme.accentText)} Active/Arch | ${tuiFg("[/]", theme.accentText)} Search | ${tuiFg("[L]", theme.accentText)} Labels | ${tuiFg("[N]", theme.accentText)} New Doc | ${tuiFg("[E]", theme.accentText)} Edit | ${tuiFg("[A/R/X]", theme.accentText)} Lifecycle | ${tuiFg("[Y]", theme.accentText)} Yank | ${tuiFg("[q]", theme.accentText)} Quit`,
+		` ${tuiFg("[Tab]", theme.accentText)}Next Tab | ${tuiFg("[V]", theme.accentText)}Active/Arch | ${tuiFg("[/]", theme.accentText)}Search | ${tuiFg("[L]", theme.accentText)}Labels | ${tuiFg("[N]", theme.accentText)}New Doc | ${tuiFg("[E]", theme.accentText)}Edit | ${tuiFg("[A/R/X]", theme.accentText)}Lifecycle | ${tuiFg("[Y]", theme.accentText)}Yank | ${formatShellKeyHints(theme)}`,
 	);
 
 	let visibleDocs: Document[] = [];
@@ -146,13 +150,15 @@ export async function mountDocsTab(
 			},
 			{
 				id: "search",
-				label: searchQuery ? `/ ${searchQuery}` : "/ Search",
+				shortcut: "/",
+				label: searchQuery || "Search",
 				tone: searchQuery ? "waiting" : "accent",
 				onPress: () => void handleSearch(),
 			},
 			{
 				id: "labels",
-				label: labelFilter.length > 0 ? `L (${labelFilter.length})` : "L Labels",
+				shortcut: "L",
+				label: labelFilter.length > 0 ? `Labels (${labelFilter.length})` : "Labels",
 				tone: labelFilter.length > 0 ? "waiting" : "accent",
 				onPress: () => void handleLabels(),
 			},
@@ -160,29 +166,42 @@ export async function mountDocsTab(
 
 		const selected = currentDoc();
 		if (!selected) {
-			actionStrip.update([{ id: "new", label: "N New Doc", onPress: () => void handleCreate() }]);
+			actionStrip.update([{ id: "new", shortcut: "N", label: "New Doc", onPress: () => void handleCreate() }]);
 			reader.setMarkdown(
-				"*No documents match the current filter. Press **N** or click **[N New Doc]** to create one.*",
+				"*No documents match the current filter. Press **[N]** or click **[N]New Doc** to create one.*",
 			);
 			ctx.screen.render();
 			return;
 		}
 
 		const caps = resolveDocumentCapabilities(selected);
-		const pills: InlineActionPill[] = [{ id: "new", label: "N New", onPress: () => void handleCreate() }];
-		if (caps.canEdit) pills.push({ id: "edit", label: "E Edit", active: true, onPress: () => void handleEdit() });
+		const pills: InlineActionPill[] = [{ id: "new", shortcut: "N", label: "New", onPress: () => void handleCreate() }];
+		if (caps.canEdit)
+			pills.push({ id: "edit", shortcut: "E", label: "Edit", active: true, onPress: () => void handleEdit() });
 		if (caps.canAdopt)
-			pills.push({ id: "adopt", label: "P Adopt", tone: "success", onPress: () => void handleAdopt() });
+			pills.push({ id: "adopt", shortcut: "P", label: "Adopt", tone: "success", onPress: () => void handleAdopt() });
 		if (caps.canArchive) {
-			pills.push({ id: "archive", label: "A Archive", tone: "waiting", onPress: () => void handleArchive() });
+			pills.push({
+				id: "archive",
+				shortcut: "A",
+				label: "Archive",
+				tone: "waiting",
+				onPress: () => void handleArchive(),
+			});
 		}
 		if (caps.canRestore) {
-			pills.push({ id: "restore", label: "R Restore", tone: "success", onPress: () => void handleRestore() });
+			pills.push({
+				id: "restore",
+				shortcut: "R",
+				label: "Restore",
+				tone: "success",
+				onPress: () => void handleRestore(),
+			});
 		}
 		if (caps.canDelete) {
-			pills.push({ id: "delete", label: "X Delete", tone: "danger", onPress: () => void handleDelete() });
+			pills.push({ id: "delete", shortcut: "X", label: "Delete", tone: "danger", onPress: () => void handleDelete() });
 		}
-		pills.push({ id: "yank", label: "Y Yank", onPress: () => void handleYank() });
+		pills.push({ id: "yank", shortcut: "Y", label: "Yank", onPress: () => void handleYank() });
 		actionStrip.update(pills);
 
 		reader.setMarkdown(formatDocMarkdown(selected));
@@ -190,8 +209,11 @@ export async function mountDocsTab(
 		ctx.screen.render();
 	};
 
+	let generation = 0;
 	const reload = async () => {
+		const version = ++generation;
 		const rawDocs = showArchived ? await ctx.core.listArchivedDocuments() : await ctx.core.listDocuments();
+		if (version !== generation) return;
 		const labelSet = new Set<string>();
 		for (const d of rawDocs) {
 			for (const l of d.labels ?? []) labelSet.add(l);
@@ -301,7 +323,7 @@ export async function mountDocsTab(
 	const handleEdit = () =>
 		runModal(async () => {
 			const selected = currentDoc();
-			if (!selected || selected.archived) return;
+			if (!selected || selected.recordSource || selected.archived) return;
 			const filePath =
 				selected.kind === "file"
 					? join(ctx.core.filesystem.docsDir, selected.path)
@@ -319,7 +341,7 @@ export async function mountDocsTab(
 	const handleAdopt = () =>
 		runModal(async () => {
 			const selected = currentDoc();
-			if (selected?.kind !== "file") return;
+			if (selected?.kind !== "file" || selected.recordSource) return;
 			const adopted = await ctx.core.adoptDocument(selected.path);
 			preferredSelector = adopted.id;
 			ctx.onDataChanged?.();
@@ -330,7 +352,7 @@ export async function mountDocsTab(
 	const handleArchive = () =>
 		runModal(async () => {
 			const selected = currentDoc();
-			if (!selected || selected.kind === "file" || selected.archived) return;
+			if (!selected || selected.recordSource || selected.kind === "file" || selected.archived) return;
 			const ok = await openConfirmPopup({
 				screen: ctx.screen,
 				title: "Archive Document",
@@ -346,7 +368,7 @@ export async function mountDocsTab(
 	const handleRestore = () =>
 		runModal(async () => {
 			const selected = currentDoc();
-			if (!selected || selected.kind === "file" || !selected.archived) return;
+			if (!selected || selected.recordSource || selected.kind === "file" || !selected.archived) return;
 			await ctx.core.restoreContentRecord("document", selected.id);
 			ctx.onDataChanged?.();
 			await reload();
@@ -356,17 +378,21 @@ export async function mountDocsTab(
 	const handleDelete = () =>
 		runModal(async () => {
 			const selected = currentDoc();
-			if (!selected || selected.kind === "file" || !selected.archived) return;
+			if (!selected || selected.recordSource || selected.kind === "file" || !selected.archived) return;
 			const ok = await openConfirmPopup({
 				screen: ctx.screen,
 				title: "Delete Archived Document",
 				message: `Permanently delete "${selected.id}"?`,
 			});
 			if (!ok) return;
-			await ctx.core.deleteContentRecord("document", selected.id);
+			const deletion = await ctx.core.deleteContentRecord("document", selected.id);
 			ctx.onDataChanged?.();
 			await reload();
-			actionBar.showNotice(` ${tuiFg(`Deleted ${selected.id}.`, theme.success)}`);
+			if (!deletion) {
+				actionBar.showNotice(` ${tuiFg(documentNotFoundMessage(selected.id), theme.danger)}`);
+				return;
+			}
+			actionBar.showNotice(` ${tuiFg(formatDeletionNotice(deletion.id, deletion), theme.success)}`);
 		});
 
 	const handleYank = async () => {
@@ -400,6 +426,16 @@ export async function mountDocsTab(
 	keys.bind(["x", "X"], () => void handleDelete());
 	keys.bind(["y", "Y"], () => void handleYank());
 
+	const store = await ctx.core.getContentStore();
+	const unsubscribe = store.subscribe(
+		(event) => {
+			if (event.type === "decisions") return;
+			const selected = currentDoc();
+			if (selected) preferredSelector ??= docSelector(selected);
+			void reload().catch((error) => actionBar.showNotice(error instanceof Error ? error.message : String(error)));
+		},
+		{ emitCurrent: false },
+	);
 	await reload();
 	docList.focus();
 
@@ -408,6 +444,8 @@ export async function mountDocsTab(
 		focus: () => docList.focus(),
 		onResize: () => actionBar.refresh(),
 		destroy: () => {
+			unsubscribe();
+			generation++;
 			keys.unbindAll();
 			actionBar.destroy();
 			filterStrip.destroy();

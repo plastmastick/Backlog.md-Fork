@@ -84,10 +84,16 @@ describe("core UUID task creation", () => {
 		const numeric = await core.createTaskFromInput(input);
 		expect(numeric.task.id).toBe("TASK-2");
 		const published = parseTask(await Bun.file(numeric.filePath ?? "").text());
+		for (const card of [queued, published]) {
+			expect(card.createdDate).toMatch(/T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+			expect(card.workflowHistory).toEqual([{ status: card.status, at: card.createdDate }]);
+			expect(card.statusHistory).toEqual([{ status: card.status, enteredAt: card.createdDate, initial: true }]);
+		}
 		const productFields = ({
 			id: _id,
 			createdDate: _created,
 			statusHistory: _history,
+			workflowHistory: _workflow,
 			revision: _revision,
 			taskGeneration: _generation,
 			...fields

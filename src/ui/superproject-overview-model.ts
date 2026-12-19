@@ -1,11 +1,35 @@
 import { Core } from "../core/backlog.ts";
-import { readWorkspaceProjectData, type WorkspaceOverviewTask } from "../core/workspace.ts";
-import { readWorkspaceProjects, type WorkspaceProject } from "../file-system/workspace.ts";
+import {
+	readWorkspaceProjectData,
+	readWorkspaceProjectSummary,
+	type WorkspaceOverviewTask,
+} from "../core/workspace.ts";
+import { mapWorkspaceProjects, readWorkspaceProjects, type WorkspaceProject } from "../file-system/workspace.ts";
 import { formatDecisionPlainText } from "../formatters/decision-plain-text.ts";
 import type { Decision, Task } from "../types/index.ts";
-import { countLeafReposInSubtree, relativeLineageLabel, subtreeProjectsOfScope } from "../utils/subproject-tree.ts";
+import { isLeafOrRecordProject, relativeLineageLabel, subtreeProjectsOfScope } from "../utils/subproject-tree.ts";
 import { newestOpenQuestion } from "../utils/task-questions.ts";
 import { createStatusResolver, isTerminalStatus } from "../utils/terminal-status.ts";
+import type { FilterPopupChoice } from "./components/filter-popup.ts";
+import { type OverviewLabel, plainOverviewLabel } from "./overview-row.ts";
+
+export async function buildSubprojectSwitcherChoices(workspaceRoot: string): Promise<FilterPopupChoice[]> {
+	const entries = await readWorkspaceProjects(workspaceRoot);
+	const projects = [{ id: ".", path: workspaceRoot }, ...entries.filter(isLeafOrRecordProject)];
+	const summaries = await mapWorkspaceProjects(projects, readWorkspaceProjectSummary);
+	const byId = new Map(entries.map((entry) => [entry.id, entry]));
+	const choices: FilterPopupChoice[] = [{ value: "__projects__", label: "★ Projects Home (Workspace Overview)" }];
+	for (const summary of summaries) {
+		if ("error" in summary) continue;
+		const lineage = summary.id === "." ? `${summary.name} (root)` : relativeLineageLabel(summary, undefined, byId);
+		const prefix = summary.taskPrefix ? `${summary.taskPrefix.toUpperCase()} · ` : "";
+		choices.push({
+			value: summary.id,
+			label: `${lineage}  (${prefix}${summary.openTasks} open)`,
+		});
+	}
+	return choices;
+}
 
 export interface OverviewNodeSnapshot {
 	entry: WorkspaceProject;
@@ -23,11 +47,10 @@ export interface OverviewNodeSnapshot {
 
 export type OverviewActionRow =
 	| { kind: "heading"; label: string }
-	| { kind: "domain"; label: string; detail: string; root: string; projectId: string; isDirectChild: boolean }
-	| { kind: "repo"; label: string; detail: string; root: string; projectId: string; isDirectChild: boolean }
-	| { kind: "question"; label: string; detail: string; root: string; projectId: string; task: Task }
-	| { kind: "decision"; label: string; detail: string }
-	| { kind: "draft"; label: string; detail: string };
+	| { kind: "domain"; label: OverviewLabel; detail: string; root: string; projectId: string; isDirectChild: boolean }
+	| { kind: "repo"; label: OverviewLabel; detail: string; root: string; projectId: string; isDirectChild: boolean }
+	| { kind: "question"; label: OverviewLabel; detail: string; projectId: string; task: Task }
+	| { kind: "decision" | "draft"; label: OverviewLabel; detail: string; projectId: string; recordId: string };
 
 async function loadNodeSnapshot(entry: WorkspaceProject): Promise<OverviewNodeSnapshot | null> {
 	if (entry.error) return null;
@@ -89,7 +112,7 @@ function formatRepoPreview(snap: OverviewNodeSnapshot, lineage: string): string 
 			lines.push(`  ○ ${task.id} - ${task.title}`);
 		}
 	}
-	lines.push("", "Press Enter or Tab to open this project's Kanban Board.");
+	lines.push("", "Press Enter to open this project's Kanban Board.");
 	return lines.join("\n");
 }
 
@@ -101,28 +124,46 @@ function collectWaitingOverviewRows(
 		for (const q of snap.questions) {
 			waitingRows.push({
 				kind: "question",
-				label: `  {yellow-fg}?{/yellow-fg} ${q.task.id}: ${q.body}  {gray-fg}(${lineage}){/gray-fg}`,
+				label: {
+					prefix: `  {yellow-fg}?{/yellow-fg} ${q.task.id}: `,
+					title: q.body,
+					note: lineage,
+					shortNote: snap.projectName,
+				},
 				detail: `{bold}${lineage} / ${q.task.id}{/bold}\n${q.task.title}\n\n{yellow-fg}Open Question Q${q.index}:{/yellow-fg}\n${q.body}\n\n${q.task.description ?? ""}\n\nPress Enter to open ${q.task.id} in Tasks.`,
-				root: snap.entry.path,
 				projectId,
 				task: q.task,
 			});
 		}
 	}
-	for (const { snap, lineage } of sources) {
+	for (const { snap, lineage, projectId } of sources) {
 		for (const dec of snap.decisions) {
 			waitingRows.push({
 				kind: "decision",
-				label: `  {yellow-fg}◆{/yellow-fg} ${dec.id}: ${dec.title}  {gray-fg}(${lineage}){/gray-fg}`,
+				projectId,
+				recordId: dec.id,
+				label: {
+					prefix: `  {yellow-fg}◆{/yellow-fg} ${dec.id}: `,
+					title: dec.title,
+					note: lineage,
+					shortNote: snap.projectName,
+				},
 				detail: `{bold}${lineage}{/bold}\n\n${formatDecisionPlainText(dec)}`,
 			});
 		}
 	}
-	for (const { snap, lineage } of sources) {
+	for (const { snap, lineage, projectId } of sources) {
 		for (const draft of snap.drafts) {
 			waitingRows.push({
 				kind: "draft",
-				label: `  {gray-fg}◌{/gray-fg} ${draft.id}: ${draft.title}  {gray-fg}(${lineage}){/gray-fg}`,
+				projectId,
+				recordId: draft.id,
+				label: {
+					prefix: `  {gray-fg}◌{/gray-fg} ${draft.id}: `,
+					title: draft.title,
+					note: lineage,
+					shortNote: snap.projectName,
+				},
 				detail: `{bold}${lineage} / ${draft.id}{/bold}\n${draft.title}\n\n${draft.description ?? "Draft record."}`,
 			});
 		}
@@ -135,12 +176,12 @@ export async function loadWorkspaceOverviewViewModel(workspaceRoot: string, acti
 	const rootConfig = await rootCore.filesystem.loadConfig({ useCache: false });
 	const rootTitle = rootConfig?.projectName || "Workspace";
 	const entries = await readWorkspaceProjects(workspaceRoot);
-	const rootSnap = await loadNodeSnapshot({ id: ".", path: workspaceRoot, name: rootTitle });
+	const [rootSnap, ...children] = await mapWorkspaceProjects(
+		[{ id: ".", path: workspaceRoot, name: rootTitle }, ...entries],
+		loadNodeSnapshot,
+	);
 	const snapshots = new Map<string, OverviewNodeSnapshot>();
-	for (const entry of entries) {
-		const snap = await loadNodeSnapshot(entry);
-		if (snap) snapshots.set(entry.id, snap);
-	}
+	for (const snap of children) if (snap) snapshots.set(snap.entry.id, snap);
 
 	const byId = new Map(entries.map((entry) => [entry.id, entry]));
 	const sources: Array<{ snap: OverviewNodeSnapshot; lineage: string; projectId: string }> = [];
@@ -168,6 +209,11 @@ export async function loadWorkspaceOverviewViewModel(workspaceRoot: string, acti
 	let totalOpen = 0;
 	let totalDone = 0;
 	let totalTasks = 0;
+	for (const { snap } of sources) {
+		totalOpen += snap.openTasks;
+		totalDone += snap.doneTasks;
+		totalTasks += snap.totalTasks;
+	}
 
 	if (entries.length === 0) {
 		rows.push({
@@ -192,14 +238,17 @@ export async function loadWorkspaceOverviewViewModel(workspaceRoot: string, acti
 			continue;
 		}
 		if (entry.isSuperproject) {
-			const repoCount = countLeafReposInSubtree(entries, entry.id);
 			const subtree = subtreeProjectsOfScope(entries, entry.id);
+			const children = subtree.length - 1;
 			const subtreeOpen = subtree.reduce((sum, node) => sum + (snapshots.get(node.id)?.openTasks ?? 0), 0);
 			const name = entry.name ?? entry.id;
 			rows.push({
 				kind: "domain",
-				label: `${indent}{bold}▸ ${name}{/bold} {gray-fg}(${entry.relativePath ?? entry.path}){/gray-fg} · ${repoCount} ${repoCount === 1 ? "repo" : "repos"} · ${subtreeOpen} open`,
-				detail: `{bold}${name} (Nested Workspace){/bold}\nKey: ${entry.id}\nPath: ${entry.relativePath ?? entry.path}\nDescendant repositories: ${repoCount}\nOpen tasks across subtree: ${subtreeOpen}\n\nPress Enter to scope Projects into ${name}.`,
+				label: {
+					full: `${indent}{bold}▸ ${name}{/bold} {gray-fg}(${entry.relativePath ?? entry.path}){/gray-fg} · ${children} ${children === 1 ? "project" : "projects"} · ${subtreeOpen} open`,
+					compact: `${indent}{bold}▸ ${name}{/bold} · ${subtreeOpen} open`,
+				},
+				detail: `{bold}${name} (Nested Workspace){/bold}\nKey: ${entry.id}\nPath: ${entry.relativePath ?? entry.path}\nNested projects: ${children}\nOpen tasks including nested projects: ${subtreeOpen}\n\nPress Enter to open ${name}.`,
 				root: entry.path,
 				projectId: entry.id,
 				isDirectChild,
@@ -208,14 +257,14 @@ export async function loadWorkspaceOverviewViewModel(workspaceRoot: string, acti
 		}
 		const snap = snapshots.get(entry.id);
 		if (!snap) continue;
-		totalOpen += snap.openTasks;
-		totalDone += snap.doneTasks;
-		totalTasks += snap.totalTasks;
 		const lineage = relativeLineageLabel({ ...entry, name: snap.projectName }, undefined, byId);
 		const activeMark = entry.id === activeProjectId ? "{cyan-fg}★{/cyan-fg}" : "●";
 		rows.push({
 			kind: "repo",
-			label: `${indent}${activeMark} ${snap.projectName} {gray-fg}(${entry.id}){/gray-fg} · ${snap.openTasks} open`,
+			label: {
+				full: `${indent}${activeMark} ${snap.projectName} {gray-fg}(${entry.id}){/gray-fg} · ${snap.openTasks} open`,
+				compact: `${indent}${activeMark} ${snap.projectName} · ${snap.openTasks} open`,
+			},
 			detail: formatRepoPreview(snap, lineage),
 			root: entry.path,
 			projectId: entry.id,
@@ -224,7 +273,7 @@ export async function loadWorkspaceOverviewViewModel(workspaceRoot: string, acti
 	}
 
 	const totalRepos = entries.filter((item) => !item.isSuperproject && !item.error).length;
-	return { rootTitle, entries, rows, totalRepos, totalOpen, totalDone, totalTasks };
+	return { rootTitle, entries, rows, waitingCount: waitingRows.length, totalRepos, totalOpen, totalDone, totalTasks };
 }
 
 export function printPlainWorkspaceOverview(
@@ -242,6 +291,6 @@ export function printPlainWorkspaceOverview(
 	);
 	console.log("");
 	for (const row of rows) {
-		console.log(row.label.replace(/\{[^{}]+\}/g, ""));
+		console.log(plainOverviewLabel(row.label));
 	}
 }

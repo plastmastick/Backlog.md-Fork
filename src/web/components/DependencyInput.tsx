@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useMemo, type KeyboardEvent } from 'react';
+import React, { useState, useId, useRef, useEffect, useMemo, type KeyboardEvent } from 'react';
 import { type Task } from '../../types';
 import { useI18n } from '../contexts/I18nContext';
 import { buildTaskIdIndex, resolveTaskReference } from '../utils/task-id-links';
@@ -26,7 +26,7 @@ const DependencyInput: React.FC<DependencyInputProps> = ({ value, onChange, avai
   const [suggestions, setSuggestions] = useState<Task[]>([]);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const inputId = 'dependency-input';
+  const inputId = useId();
   const suggestionSource = suggestableTasks ?? availableTasks;
 
   // Resolve chips through the same canonical identity the markdown auto-links use, so
@@ -107,7 +107,6 @@ const DependencyInput: React.FC<DependencyInputProps> = ({ value, onChange, avai
     return <p className="font-mono text-xs font-normal text-ink-3">{t('common.none')}</p>;
   }
 
-  // A quiet field, as the property values beside it: its frame shows on hover and focus.
   return (
     <div className="w-full">
       {resolvedLabel ? (
@@ -115,7 +114,7 @@ const DependencyInput: React.FC<DependencyInputProps> = ({ value, onChange, avai
           {resolvedLabel}
         </label>
       ) : null}
-      <div className="relative property-field focus-within:bg-surface">
+      <div className={onChange ? "relative grid items-center property-field" : undefined}>
         <div className="max-h-60 overflow-auto py-0.5">
           {value.length > 0 && (
             <div className="flex flex-wrap gap-1 py-0.5">
@@ -162,7 +161,10 @@ const DependencyInput: React.FC<DependencyInputProps> = ({ value, onChange, avai
               ref={textareaRef}
               id={inputId}
               aria-label={resolvedLabel || t('taskDetails.addDependency')}
+              aria-autocomplete="list"
+              aria-controls={suggestions.length > 0 ? `${inputId}-options` : undefined}
               value={inputValue}
+              data-pending-entry
               onChange={handleInputChange}
               onKeyDown={handleKeyDown}
               placeholder={value.length === 0 ? t('taskDetails.addDependency') : t('taskDetails.addAnotherDependency')}
@@ -173,7 +175,7 @@ const DependencyInput: React.FC<DependencyInputProps> = ({ value, onChange, avai
         </div>
 
         {onChange && suggestions.length > 0 && (
-          <div className="absolute left-0 top-full z-10 mt-1 max-h-64 w-full overflow-auto overscroll-contain rounded-control border border-line bg-surface py-1 shadow-lg">
+          <div id={`${inputId}-options`} className="dependency-options absolute left-0 top-full z-10 mt-1 max-h-64 w-full overflow-auto overscroll-contain rounded-control border border-line bg-surface py-1 shadow-lg">
             {suggestions.map((task, index) => (
               <button
                 key={task.id}

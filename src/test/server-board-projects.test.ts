@@ -69,9 +69,19 @@ describe("Board project HTTP contract", () => {
 		expect((await request("/api/tasks", "POST", { title: "Blocked child", parentTaskId: legacyId })).status).toBe(400);
 		expect((await request(`/api/tasks/${legacyId}`, "PUT", { description: "Legacy edit" })).status).toBe(200);
 
-		const parent = await request("/api/tasks", "POST", { title: "Published root", projectKey: alpha.key });
+		const roles = {
+			taskAuthor: "@author",
+			taskAnalyst: "@analyst",
+			taskDeveloper: "@developer",
+			taskTester: "@tester",
+		};
+		const parent = await request("/api/tasks", "POST", { title: "Published root", projectKey: alpha.key, ...roles });
 		expect(parent.status).toBe(201);
 		const { id } = (await parent.json()) as Task;
+		const rows = await (await request("/api/tasks")).json();
+		const row = rows.find((item: { id: string }) => item.id === id);
+		expect(row).toMatchObject({ projectKey: alpha.key, ...roles, rowSummary: expect.any(Object) });
+		expect(row).not.toHaveProperty("rawContent");
 		const child = await request("/api/tasks", "POST", { title: "Inherited child", parentTaskId: id });
 		expect(child.status).toBe(201);
 		expect(await child.json()).toMatchObject({ id: `${id}.1`, parentTaskId: id, projectKey: alpha.key });

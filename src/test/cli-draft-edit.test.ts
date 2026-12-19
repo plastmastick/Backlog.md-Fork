@@ -65,6 +65,17 @@ describe("CLI draft edit", () => {
 		expect(reloaded?.assignee).toEqual(["@alice"]);
 		expect(reloaded?.labels).toEqual(["ui"]);
 		expect(reloaded?.status).toBe("Draft");
+
+		const blank = await $`bun ${CLI_PATH} draft edit ${draft.id} -a ${""} --clear-labels`
+			.cwd(TEST_DIR)
+			.quiet()
+			.nothrow();
+		expect(blank.exitCode).toBe(1);
+		expect(blank.stderr.toString()).toContain("--clear-assignees");
+		expect(await core.filesystem.loadDraft(draft.id)).toMatchObject({ assignee: ["@alice"], labels: ["ui"] });
+
+		await $`bun ${CLI_PATH} draft edit ${draft.id} --clear-assignees`.cwd(TEST_DIR).quiet();
+		expect((await core.filesystem.loadDraft(draft.id))?.assignee).toEqual([]);
 	});
 
 	it("reports an unchanged no-flag edit without mutating the draft", async () => {
@@ -521,7 +532,7 @@ describe("atomic draft editing", () => {
 		const promotingCore = new Core(TEST_DIR);
 		try {
 			expect(await promotingCore.filesystem.loadDraft(draftId)).not.toBeNull();
-			expect(await promotingCore.promoteDraft(draftId, false)).toBe(true);
+			expect(await promotingCore.promoteDraft(draftId, false)).not.toBeNull();
 			expect(await promotingCore.filesystem.loadDraft(draftId)).toBeNull();
 		} finally {
 			promotingCore.disposeContentStore();
@@ -972,6 +983,7 @@ describe("draft identity edge cases", () => {
 			"--title",
 			"--description",
 			"--assignee",
+			"--clear-assignees",
 			"--label",
 			"--add-label",
 			"--remove-label",
@@ -986,7 +998,12 @@ describe("draft identity edge cases", () => {
 			"--comment",
 			"--final-summary",
 			"--depends-on",
+			"--add-dep",
+			"--remove-dep",
 			"--clear-deps",
+			"--add-modified-file",
+			"--remove-modified-file",
+			"--clear-modified-files",
 			"--ref",
 			"--add-ref",
 			"--doc",

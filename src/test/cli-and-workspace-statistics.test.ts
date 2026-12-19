@@ -4,9 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runStatisticsCommand } from "../commands/statistics.ts";
 import { Core } from "../core/backlog.ts";
-import type { StatisticsSnapshot } from "../core/statistics.ts";
+import { computeProjectStatistics, type StatisticsSnapshot } from "../core/statistics.ts";
 import { readWorkspaceProjects } from "../file-system/workspace.ts";
+import {
+	type FormatStatisticsPlainTextOptions,
+	formatStatisticsPlainText,
+} from "../formatters/statistics-plain-text.ts";
 import { BacklogServer } from "../server/index.ts";
+import type { Decision, Task } from "../types/index.ts";
 
 let tempRoots: string[] = [];
 let activeServers: BacklogServer[] = [];
@@ -135,7 +140,7 @@ describe("CLI statistics command and workspace HTTP endpoints", () => {
 			schemaVersion: number;
 			kind: string;
 		};
-		expect(wsEnvelope.schemaVersion).toBe(1);
+		expect(wsEnvelope.schemaVersion).toBe(2);
 		expect(wsEnvelope.kind).toBe("statistics");
 		expect(wsEnvelope.scope.kind).toBe("workspace");
 		expect(wsEnvelope.scope.projectCount).toBe(3);
@@ -233,6 +238,7 @@ describe("CLI statistics command and workspace HTTP endpoints", () => {
 		expect(apiEnvelope.distributions).toBeDefined();
 
 		// 4. Workspace HTTP server routes (/workspace/api/statistics, /projects/platform/api/statistics, /statistics)
+		await apiCore.updateTaskFromInput(createdApiTask.task.id, { description: "Rotate signing keys without downtime." });
 		const server = new BacklogServer({
 			root,
 			file: join(root, "backlog", "config.yml"),
@@ -261,6 +267,19 @@ describe("CLI statistics command and workspace HTTP endpoints", () => {
 		expect(domainStats.scope.kind).toBe("workspace");
 		expect(domainStats.scope.projectCount).toBe(2);
 		expect(domainStats.summary.totalTasks).toBe(4);
+		// The fixture tasks were created and one was edited during this run, so both routes list recent activity.
+		const recentLists: Record<string, Task[]> = {
+			workspaceCreated: rootStats.recentActivity.created,
+			workspaceUpdated: rootStats.recentActivity.updated,
+			platformCreated: domainStats.recentActivity.created,
+			platformUpdated: domainStats.recentActivity.updated,
+		};
+		const namesWhere = (matches: (tasks: Task[]) => boolean) =>
+			Object.entries(recentLists)
+				.filter(([, tasks]) => matches(tasks))
+				.map(([name]) => name);
+		expect(namesWhere((tasks) => tasks.length === 0)).toEqual([]);
+		expect(namesWhere((tasks) => tasks.some((task) => "rawContent" in task))).toEqual([]);
 
 		const spaRes = await fetch(`http://127.0.0.1:${port}/statistics`);
 		expect(spaRes.status).toBe(200);
@@ -271,7 +290,7 @@ describe("CLI statistics command and workspace HTTP endpoints", () => {
 		expect(domainSpaRes.headers.get("content-type")).toContain("text/html");
 	});
 
-	it("keeps CLI statistics, search, board export, and task list on working copy while interactive/Web statistics include cross-branch tasks and contestedIds", async () => {
+	it("shares branch tasks and contested IDs across CLI statistics, search, board export, list and detail", async () => {
 		const { $ } = await import("bun");
 		const { getTestCliPath } = await import("./test-cli.ts");
 		const { loadSingleProjectStatistics, readProjectStatisticsInput } = await import("../core/statistics-loader.ts");
@@ -298,17 +317,30 @@ describe("CLI statistics command and workspace HTTP endpoints", () => {
 			runStatisticsCommand({ kind: "project", root: repoDir, outputMode: "json", windowDays: null }),
 		);
 		const cliStats = JSON.parse(cliStatsRaw) as StatisticsSnapshot;
-		expect(cliStats.summary.totalTasks).toBe(1);
+		expect(cliStats.summary.totalTasks).toBe(2);
+
+		const list = await $`bun ${cliPath} task list --json`.cwd(repoDir).quiet();
+		expect(JSON.parse(list.stdout.toString()).tasks.map((task: { id: string }) => task.id)).toEqual([
+			"TASK-1",
+			"TASK-2",
+		]);
+		const detail = await $`bun ${cliPath} task view 2 --plain`.cwd(repoDir).quiet();
+		expect(detail.stdout.toString()).toContain("Feature branch exclusive");
+		const edit = await $`bun ${cliPath} task edit 2 -s Done`.cwd(repoDir).quiet().nothrow();
+		expect(edit.exitCode).toBe(1);
+		expect(edit.stderr.toString()).toContain("feature/other");
+		expect(await core.fs.loadTask("TASK-2")).toBeNull();
 
 		const cliSearch = await $`bun ${cliPath} search "token-xyz" --plain`.cwd(repoDir).quiet().nothrow();
-		expect(cliSearch.stdout.toString()).not.toContain("Feature branch exclusive");
+		expect(cliSearch.exitCode).toBe(0);
+		expect(cliSearch.stdout.toString()).toContain("Feature branch exclusive");
 
 		const exportPath = join(repoDir, "Exported-Board.md");
 		const cliExport = await $`bun ${cliPath} board export ${exportPath} --force`.cwd(repoDir).quiet().nothrow();
 		expect(cliExport.exitCode).toBe(0);
 		const exportedMd = await Bun.file(exportPath).text();
 		expect(exportedMd).toContain("Main branch baseline");
-		expect(exportedMd).not.toContain("Feature branch exclusive");
+		expect(exportedMd).toContain("Feature branch exclusive");
 
 		// Interactive TUI statistics (includeCrossBranch: true) sees both branches and preserves ambiguousIds
 		const tuiStats = await loadSingleProjectStatistics(new Core(repoDir), { includeCrossBranch: true });
@@ -334,5 +366,107 @@ describe("CLI statistics command and workspace HTTP endpoints", () => {
 
 		const crossBranchInput = await readProjectStatisticsInput(new Core(repoDir), { includeCrossBranch: true });
 		expect(crossBranchInput.ambiguousIds?.has("TASK-1")).toBe(true);
+	});
+
+	it("lists a ready unblocker before a blocked one in the plain report and labels the blocked one as blocked", () => {
+		const task = (id: string, title: string, dependencies: string[] = []): Task => ({
+			id,
+			title,
+			status: "To Do",
+			assignee: [],
+			labels: [],
+			dependencies,
+			createdDate: "2026-12-01",
+		});
+		const snapshot = computeProjectStatistics({
+			tasks: [
+				task("T-1", "Ready root"),
+				task("T-2", "Middle step", ["T-1"]),
+				task("T-3", "Leaf A", ["T-2"]),
+				task("T-4", "Leaf B", ["T-2"]),
+			],
+		});
+
+		const unblockerLines = formatStatisticsPlainText(snapshot)
+			.split("\n")
+			.filter((line) => line.includes(" unblocks "));
+		expect(unblockerLines).toHaveLength(2);
+		expect(unblockerLines[0]).toContain("T-1 - Ready root");
+		expect(unblockerLines[0]).toEndWith(" · Ready now)");
+		expect(unblockerLines[1]).toContain("T-2 - Middle step");
+		expect(unblockerLines[1]).toEndWith(" · Blocked)");
+	});
+
+	it("says how many more items follow a shortened list in the plain report", () => {
+		const now = new Date();
+		const today = now.toISOString().slice(0, 10);
+		const proposedDecision = (n: number): Decision => ({
+			id: `decision-${n}`,
+			title: `Choice ${n}`,
+			date: today,
+			status: "proposed",
+			context: "",
+			decision: "",
+			consequences: "",
+			rawContent: "",
+		});
+		const assignedTask = (n: number): Task => ({
+			id: `T-${n}`,
+			title: `Task ${n}`,
+			status: "To Do",
+			assignee: [`@person-${n}`],
+			labels: [],
+			dependencies: [],
+			createdDate: today,
+		});
+		const tasks = [1, 2, 3, 4, 5, 6, 7].map(assignedTask);
+		tasks[0] = {
+			...assignedTask(1),
+			questions: [
+				{ index: 1, body: "Which format?", createdDate: today },
+				{ index: 2, body: "Which folder?", createdDate: today },
+			],
+		};
+		const snapshot = computeProjectStatistics({
+			tasks,
+			decisions: [1, 2, 3, 4, 5].map(proposedDecision),
+			referenceDate: now,
+		});
+		// The decision rows and the line after them, up to the next heading.
+		const decisionList = (options?: FormatStatisticsPlainTextOptions): string[] => {
+			const lines = formatStatisticsPlainText(snapshot, options).split("\n");
+			const rows = lines.slice(lines.indexOf("  Proposed Decisions: 5") + 1);
+			const end = rows.findIndex((line) => !line.startsWith("    "));
+			return rows.slice(0, end).map((line) => line.trim());
+		};
+
+		expect(decisionList()).toEqual([
+			"* decision-1: Choice 1 (0d)",
+			"* decision-2: Choice 2 (0d)",
+			"* decision-3: Choice 3 (0d)",
+			"+2 more",
+		]);
+		expect(decisionList({ maxCount: 5 })).toHaveLength(5);
+		expect(decisionList({ maxCount: 5 }).some((line) => line.endsWith(" more"))).toBe(false);
+		expect(decisionList({ skip: 1 })).toEqual([
+			"* decision-2: Choice 2 (0d)",
+			"* decision-3: Choice 3 (0d)",
+			"* decision-4: Choice 4 (0d)",
+			"+1 more",
+		]);
+		expect(decisionList({ skip: 2 })).toHaveLength(3);
+		expect(decisionList({ skip: 2 }).some((line) => line.endsWith(" more"))).toBe(false);
+
+		// A question row names its unit, so it does not read like the list's "+N more".
+		const report = formatStatisticsPlainText(snapshot);
+		expect(report).toContain("? (+1 more question) (0d)");
+
+		// An inline list ends with the same entry: six of the seven assignees are named, and --max-count shows all.
+		const assigneeLine = (options?: FormatStatisticsPlainTextOptions) =>
+			formatStatisticsPlainText(snapshot, options)
+				.split("\n")
+				.find((line) => line.startsWith("Assignees: ")) ?? "";
+		expect(assigneeLine()).toEndWith(" · +1 more");
+		expect(assigneeLine({ maxCount: 7 })).not.toContain(" more");
 	});
 });

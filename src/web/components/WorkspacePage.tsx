@@ -12,7 +12,7 @@ import { I18nProvider, useI18n } from "../contexts/I18nContext";
 import { ThemeProvider } from "../contexts/ThemeContext";
 import { type ReportDependencyCleanup, useDependencyCleanupNotice } from "../hooks/useDependencyCleanupNotice";
 import { useWorkspace } from "../contexts/WorkspaceContext";
-import { overviewTaskProject, readTaskRouteState, type TaskPresentation, taskRouteOf } from "../lib/task-links";
+import { overviewTaskProject, pageBeneath, readTaskRouteState, type TaskPresentation, taskRouteOf } from "../lib/task-links";
 import { readActivePanelRecord } from "../lib/record-panel";
 import { projectPageBase } from "../lib/workspace";
 import { TaskPageLayer } from "./Layout";
@@ -125,16 +125,15 @@ function OverviewTask({ id, presentation, onClose, onDependencyCleanup }: {
 function OverviewScreen({ scopeId }: { scopeId?: string }) {
 	const { onDependencyCleanup, toast } = useDependencyCleanupNotice();
 	const { t, tPlural } = useI18n();
-	const { projects, rootName } = useWorkspace()!;
+	const { projects, projectsWithRoot, rootName } = useWorkspace()!;
 	const location = useLocation();
 	const navigate = useNavigate();
 	const { workspaceRecords } = useBrowserAccess();
-	const hasOverlayPanel = Boolean(readActivePanelRecord(location)?.overlay);
+	const panel = readActivePanelRecord(location);
+	const hasOverlayPanel = panel?.kind === "doc" || panel?.kind === "decision";
 	const route = workspaceRecords ? null : taskRouteOf(location);
 	const selectedId = route ? overviewTaskProject(location) : undefined;
-	const isRootTask = selectedId === ".";
-	const project = selectedId && !isRootTask ? projects.find((entry) => entry.id === selectedId) : undefined;
-	const hasValidOwner = Boolean(project || isRootTask);
+	const hasValidOwner = projectsWithRoot.some((entry) => entry.id === selectedId);
 	const error = route && !hasValidOwner
 		? (selectedId ? t("overview.projectNotFound", { id: selectedId }) : t("overview.taskLinkNeedsProject"))
 		: readTaskRouteState(location.state).taskRouteError;
@@ -143,11 +142,12 @@ function OverviewScreen({ scopeId }: { scopeId?: string }) {
 		if (route) closeSelection();
 		else navigate(location, { replace: true, state: null });
 	};
-	const scopeEntry = scopeId ? projects.find((entry) => entry.id === scopeId) : undefined;
+	const scopeEntry = projectsWithRoot.find((entry) => entry.id === (scopeId ?? "."));
 	const scopeBase = scopeId ? projectPageBase(scopeId) : "";
-	const isAllTasks = !workspaceRecords && location.pathname === `${scopeBase}/tasks`;
-	const isArchitecture = !workspaceRecords && location.pathname === `${scopeBase}/architecture`;
-	const isStatistics = !workspaceRecords && location.pathname === `${scopeBase}/statistics`;
+	const page = route ? pageBeneath(location, selectedId) : location;
+	const isAllTasks = !workspaceRecords && page.pathname === `${scopeBase}/tasks`;
+	const isArchitecture = !workspaceRecords && page.pathname === `${scopeBase}/architecture`;
+	const isStatistics = !workspaceRecords && page.pathname === `${scopeBase}/statistics`;
 	const subTabSuffix: "" | "/tasks" | "/architecture" | "/statistics" = isAllTasks
 		? "/tasks"
 		: isArchitecture
@@ -156,7 +156,7 @@ function OverviewScreen({ scopeId }: { scopeId?: string }) {
 				? "/statistics"
 				: "";
 	const scopedDescendants = descendantProjectsOfScope(projects, scopeId);
-	const scopedSubtree = subtreeProjectsOfScope(projects, scopeId);
+	const scopedSubtree = subtreeProjectsOfScope(projectsWithRoot, scopeId);
 	const leafCount = countLeafReposInSubtree(projects, scopeId);
 	const headerName = scopeEntry ? (scopeEntry.name ?? scopeEntry.id) : rootName;
 	return (
@@ -172,7 +172,7 @@ function OverviewScreen({ scopeId }: { scopeId?: string }) {
 					)}
 					<div className="min-h-0 flex-1 overflow-auto">
 						{workspaceRecords ? (
-							<WorkspaceRecords />
+							<WorkspaceRecords onDependencyCleanup={onDependencyCleanup} />
 						) : isAllTasks ? (
 							<SuperprojectTasksView projects={scopedSubtree} scopeId={scopeId} />
 						) : isArchitecture ? (
@@ -194,12 +194,15 @@ function OverviewScreen({ scopeId }: { scopeId?: string }) {
 						)}
 					</div>
 				</div>
-				{hasValidOwner && route && (
-					<TaskPageLayer presentation={route.presentation}>
+				<TaskPageLayer
+					open={Boolean(hasValidOwner && route)}
+					presentation={route?.presentation ?? "panel"}
+					inert={hasOverlayPanel}
+				>
+					{hasValidOwner && route && (
 						<BrowserAccessProvider
 							key={selectedId}
-							projectId={isRootTask ? undefined : project?.id}
-							workspaceRecords={isRootTask}
+							projectId={selectedId}
 						>
 							<OverviewTask
 								id={route.taskId}
@@ -208,8 +211,8 @@ function OverviewScreen({ scopeId }: { scopeId?: string }) {
 								onDependencyCleanup={onDependencyCleanup}
 							/>
 						</BrowserAccessProvider>
-					</TaskPageLayer>
-				)}
+					)}
+				</TaskPageLayer>
 				<RecordInspectPanel />
 			</main>
 			{error && <TaskRouteNotice message={error} onDismiss={dismissNotice} />}

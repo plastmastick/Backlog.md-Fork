@@ -1,8 +1,5 @@
-import {
-	type AgentInstructionWriteResult,
-	addAgentInstructions,
-	resolveInitAgentInstructionFiles,
-} from "../agent-instructions.ts";
+import { basename } from "node:path";
+import { type AgentInstructionWriteResult, addAgentInstructions } from "../agent-instructions.ts";
 import { DEFAULT_INIT_CONFIG } from "../constants/index.ts";
 import type { BacklogConfig } from "../types/index.ts";
 import { normalizeProjectBacklogDirectory } from "../utils/backlog-directory.ts";
@@ -10,6 +7,12 @@ import { normalizeBrowserHostname } from "../utils/browser-host.ts";
 import { getTaskPrefixError } from "../utils/prefix-config.ts";
 import type { Core } from "./backlog.ts";
 import { applyFilesystemOnlyCascade } from "./config-schema.ts";
+import { upgradeV1Project } from "./upgrade-v1.ts";
+
+/** At a filesystem root the folder name is empty, so the user must supply one. */
+export function defaultProjectName(folder: string, config?: BacklogConfig | null): string {
+	return config?.projectName || basename(folder);
+}
 
 export function formatAgentInstructionResults(results: AgentInstructionWriteResult[]): string {
 	const labels: Array<[AgentInstructionWriteResult["action"], string]> = [
@@ -103,7 +106,6 @@ export async function initializeProject(
 			normalizedAdvancedConfig.activeBranchDays ?? existingConfig?.activeBranchDays ?? d.activeBranchDays,
 		defaultPort: normalizedAdvancedConfig.defaultPort ?? existingConfig?.defaultPort ?? d.defaultPort,
 		autoOpenBrowser: normalizedAdvancedConfig.autoOpenBrowser ?? existingConfig?.autoOpenBrowser ?? d.autoOpenBrowser,
-		taskResolutionStrategy: existingConfig?.taskResolutionStrategy || "most_recent",
 		prefixes: existingConfig?.prefixes || {
 			task: normalizedAdvancedConfig.taskPrefix || "task",
 		},
@@ -184,17 +186,21 @@ export async function initializeProject(
 		core.filesystem.setBacklogDirectory(selectedBacklogDirectory);
 		core.filesystem.setConfigLocation(effectiveConfigLocation);
 		await core.filesystem.ensureBacklogStructure();
+		// An existing collection needs the same review as an older project.
+		const unreadable: string[] = [];
+		const existingDocs = await core.filesystem.listDocuments(unreadable);
+		config.autoAssignDocumentIds = !unreadable.length && !existingDocs.some((doc) => doc.kind === "file");
 		await core.filesystem.saveConfig(config);
+		// A newly configured directory can already contain records.
+		await upgradeV1Project(projectRoot, "init");
+		config.dataSchemaVersion = 2;
 		await core.ensureConfigLoaded();
 	}
 
-	const targetInstructionFiles = resolveInitAgentInstructionFiles(projectRoot);
-	const agentInstructionResults = await addAgentInstructions(
-		projectRoot,
-		core.gitOps,
-		targetInstructionFiles,
-		config.autoCommit,
-	);
+	const agentInstructionResults =
+		config.manageAgentInstructions === false
+			? []
+			: await addAgentInstructions(projectRoot, core.gitOps, undefined, config.autoCommit);
 	const agentFilesSummary = formatAgentInstructionResults(agentInstructionResults);
 
 	return {

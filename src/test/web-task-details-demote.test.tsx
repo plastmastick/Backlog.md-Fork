@@ -145,6 +145,10 @@ describe("Web task demotion from the task page", () => {
 		const edit = [...container.querySelectorAll("button")].find((item) => item.textContent?.trim() === "Edit");
 		if (!edit) throw new Error("Missing edit action");
 		await click(edit);
+		for (const field of fields) {
+			const toggle = [...container.querySelectorAll('button[aria-expanded="false"]')].find(item => item.textContent?.includes(field.en));
+			if (toggle) await click(toggle as HTMLButtonElement);
+		}
 		const editorByName = (name: string) => container.querySelector<HTMLElement>(`.cm-content[aria-label="${name}"]`);
 		const editors = fields.map((field) => {
 			const element = editorByName(field.en);
@@ -204,7 +208,7 @@ describe("Web task demotion from the task page", () => {
 		const originalDemoteTask = apiClient.demoteTask.bind(apiClient);
 		apiClient.demoteTask = async () => {
 			apiCalls += 1;
-			return { success: true, cleanedTaskIds: [] };
+			return { success: true, cleanedRecordIds: [], notCleaned: [] };
 		};
 		window.confirm = () => false;
 
@@ -223,7 +227,7 @@ describe("Web task demotion from the task page", () => {
 		const originalDemoteTask = apiClient.demoteTask.bind(apiClient);
 		apiClient.demoteTask = async (id) => {
 			events.push(`api:${id}`);
-			return { success: true, cleanedTaskIds: [] };
+			return { success: true, cleanedRecordIds: [], notCleaned: [] };
 		};
 		window.confirm = () => true;
 		window.addEventListener("drafts-updated", () => events.push("drafts"), { once: true });
@@ -343,7 +347,7 @@ describe("Web task demotion from the task page", () => {
 		apiClient.demoteTask = async () => {
 			markStarted?.();
 			await requestRelease;
-			return { success: true, cleanedTaskIds: [] };
+			return { success: true, cleanedRecordIds: [], notCleaned: [] };
 		};
 		window.confirm = () => true;
 		const onDraftsUpdated = () => draftEvents++;

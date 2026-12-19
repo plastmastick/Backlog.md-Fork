@@ -6,18 +6,25 @@ import { renderToString } from "react-dom/server";
 import { HashRouter, MemoryRouter, Route, Routes } from "react-router-dom";
 import { type TaskDetail, toTaskDetail } from "../core/task-detail.ts";
 import type { Decision, Document, Task } from "../types/index.ts";
+import DecisionEditor from "../web/components/DecisionEditor.tsx";
+import DecisionPageLayout from "../web/components/DecisionPageLayout.tsx";
 import { AppContent } from "../web/App.tsx";
 import DecisionDetail from "../web/components/DecisionDetail.tsx";
+import DecisionReviewDrawer from "../web/components/DecisionReviewDrawer.tsx";
 import DecisionLog from "../web/components/DecisionLog.tsx";
 import DocumentationDetail from "../web/components/DocumentationDetail.tsx";
 import DocumentationIndex from "../web/components/DocumentationIndex.tsx";
 import MarkdownEditor from "../web/components/MarkdownEditor.tsx";
 import MermaidMarkdown from "../web/components/MermaidMarkdown.tsx";
+import { RecordBacklinksSection } from "../web/components/RecordPage.tsx";
 import TaskDetails from "../web/components/TaskDetails.tsx";
+import WorkspaceNavigation from "../web/components/WorkspaceNavigation.tsx";
+import WorkspaceRecords from "../web/components/WorkspaceRecords.tsx";
 import { BrowserAccessProvider } from "../web/contexts/BrowserAccessContext.tsx";
 import { I18nProvider } from "../web/contexts/I18nContext.tsx";
 import { TaskIdIndexProvider } from "../web/contexts/TaskIdIndexContext.tsx";
 import { ThemeProvider } from "../web/contexts/ThemeContext.tsx";
+import { WorkspaceProvider } from "../web/contexts/WorkspaceContext.tsx";
 import type { DecisionWithDetail, DocumentWithDetail } from "../web/lib/api.ts";
 import type { BrowserSnapshot } from "../web/lib/browser-snapshot.ts";
 import { setNativeInputValue } from "./react-dom-input.ts";
@@ -37,6 +44,7 @@ const globals = [
 	"Event",
 	"CustomEvent",
 	"WebSocket",
+	"EventSource",
 	"requestAnimationFrame",
 	"cancelAnimationFrame",
 	"IS_REACT_ACT_ENVIRONMENT",
@@ -82,6 +90,7 @@ beforeEach(() => {
 		Event: window.Event,
 		CustomEvent: window.CustomEvent,
 		WebSocket: TestWebSocket,
+		EventSource: class { close() {} },
 		requestAnimationFrame: (cb: FrameRequestCallback) => window.setTimeout(cb, 0),
 		cancelAnimationFrame: (id: number) => window.clearTimeout(id),
 		IS_REACT_ACT_ENVIRONMENT: true,
@@ -127,6 +136,92 @@ function findButton(label: string, scope: ParentNode = container): HTMLButtonEle
 		(button) => !button.closest("[hidden]") && button.textContent?.trim() === label,
 	);
 }
+
+it("reviews a proposal with the owner’s allowed actions and keeps it open on failure", async () => {
+	const decision: Decision = {
+		id: "decision-1", title: "Use trace headers", date: "2026-04-04", status: "proposed",
+		context: "Correlation", decision: "Use W3C", consequences: "Linked traces",
+		rawContent: "## Context\n\nCorrelation\n\n## Evidence\n\nTraces.",
+	};
+	const requests: string[] = [];
+	globalThis.fetch = (async (input, init) => {
+		const url = String(input);
+		if (url.endsWith("/workspace/api/decision-statuses")) return Response.json(["Proposed", "Accepted"]);
+		if (init?.method === "PUT") {
+			requests.push(`${url} ${JSON.parse(String(init.body)).status}`);
+			if (requests.length > 1) return Response.json({});
+			return Response.json({ error: "Review changed" }, { status: 409 });
+		}
+		return Response.json({}, { status: 404 });
+	}) as typeof fetch;
+	let resolved = 0;
+	let closed = 0;
+	await mount(<DecisionReviewDrawer decision={decision} project={{ id: ".", path: "/workspace", name: "Team" }}
+		onResolved={() => { resolved++; }} onClose={() => { closed++; }} />);
+	expect(findButton("Reject")).toBeUndefined();
+	expect(container.querySelector("aside a")?.getAttribute("href")).toBe("/workspace/decisions/1/use-trace-headers");
+	const accept = findButton("Accept")!;
+	await act(async () => { accept.click(); accept.click(); });
+	expect(requests).toEqual(["/workspace/api/decisions/decision-1 Accepted"]);
+	expect(resolved).toBe(0);
+	expect(container.querySelector('[role="alert"]')?.textContent).toContain("Review changed");
+	await act(async () => accept.click());
+	expect(resolved).toBe(1);
+	expect(closed).toBe(0);
+});
+
+describe("Task architecture references", () => {
+	async function addReference(value: string) {
+		const label = Array.from(container.querySelectorAll("label")).find((item) => item.textContent === "Add reference");
+		const field = label?.control as HTMLInputElement;
+		expect(field).toBeTruthy();
+		await act(async () => {
+			setNativeInputValue(field, value);
+			field.form!.requestSubmit();
+		});
+	}
+
+	it("includes a new reference only when the user creates the task", async () => {
+		const created: Partial<Task>[] = [];
+		await mount(
+			<TaskDetails
+				onClose={() => {}}
+				onSubmit={async (data) => {
+					created.push(data);
+				}}
+			/>,
+		);
+		const title = container.querySelector<HTMLInputElement>('input[aria-label="Title"]')!;
+		await act(async () => setNativeInputValue(title, "Build cart"));
+		await addReference("cart");
+		expect(created).toHaveLength(0);
+		await act(async () => findButton("Create")?.click());
+		expect(created).toMatchObject([{ title: "Build cart", references: ["cart"] }]);
+	});
+
+	it("saves the first reference from the compact task panel and still allows adding one after removal", async () => {
+		const task: Task = {
+			id: "TASK-12",
+			title: "Build cart",
+			status: "To Do",
+			assignee: [],
+			createdDate: "2026-01-10",
+			labels: [],
+			dependencies: [],
+		};
+		const writes: string[][] = [];
+		globalThis.fetch = (async (_input, init) => {
+			const { references } = JSON.parse(String(init?.body));
+			writes.push(references);
+			return Response.json({ ...task, references });
+		}) as typeof fetch;
+		await mount(<TaskDetails presentation="panel" task={task} onClose={() => {}} />);
+		await addReference("cart");
+		await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Remove reference cart"]')?.click());
+		await addReference("catalog");
+		expect(writes).toEqual([["cart"], [], ["catalog"]]);
+	});
+});
 
 function folderContents(button: HTMLButtonElement): HTMLElement {
 	const contents = document.getElementById(button.getAttribute("aria-controls") ?? "");
@@ -331,12 +426,12 @@ describe("Backlog 2.0 Web UI docs, decisions, assets, and governance", () => {
 		</Routes></I18nProvider>, "/documentation");
 		expect(container.textContent).toContain("Документов пока нет");
 		await mount(<I18nProvider initialPreference="ru"><Routes>
-			<Route path="/documentation/:id" element={<DocumentationDetail refreshVersion={0} onRefreshData={async () => {}} />} />
+			<Route path="/documentation/:id" element={<DocumentationDetail refreshVersion={0} onRefreshData={async () => {}} onDependencyCleanup={() => {}} />} />
 		</Routes></I18nProvider>, "/documentation/doc-980");
 		expect(container.querySelector('[role="alert"]')?.textContent).toBe("Документ doc-980 не найден");
 		status = 403;
 		await mount(<I18nProvider initialPreference="ru"><Routes>
-			<Route path="/documentation/:id" element={<DocumentationDetail refreshVersion={1} onRefreshData={async () => {}} />} />
+			<Route path="/documentation/:id" element={<DocumentationDetail refreshVersion={1} onRefreshData={async () => {}} onDependencyCleanup={() => {}} />} />
 		</Routes></I18nProvider>, "/documentation/doc-980");
 		expect(container.querySelector('[role="alert"]')?.textContent).toBe("Sample diagnostic");
 		expect(findButton("Повторить")).toBeDefined();
@@ -541,7 +636,7 @@ describe("Backlog 2.0 Web UI docs, decisions, assets, and governance", () => {
 								/>
 								<Route
 									path="documentation/:id/:title?"
-									element={<DocumentationDetail refreshVersion={0} onRefreshData={async () => {}} />}
+									element={<DocumentationDetail refreshVersion={0} onRefreshData={async () => {}} onDependencyCleanup={() => {}} />}
 								/>
 							</Routes>
 						</HashRouter>
@@ -619,6 +714,105 @@ describe("Backlog 2.0 Web UI docs, decisions, assets, and governance", () => {
 		expect(standaloneDoc.querySelector("img")?.getAttribute("src")).toBe("/assets/local.png");
 	});
 
+	for (const section of ["documentation", "decisions"]) {
+		it(`focuses the title and requires text before creating a record in ${section}`, async () => {
+			globalThis.fetch = (async (input) => {
+				if (String(input).endsWith("/api/decision-statuses")) return Response.json(["Proposed"]);
+				return Response.json({}, { status: 404 });
+			}) as typeof fetch;
+			await mount(
+				<Routes>
+					<Route path="/documentation/:id" element={<DocumentationDetail refreshVersion={0} onRefreshData={async () => {}} onDependencyCleanup={() => {}} />} />
+					<Route path="/decisions/:id" element={<DecisionDetail decisions={[]} onRefreshData={async () => {}} onDependencyCleanup={() => {}} />} />
+				</Routes>,
+				`/${section}/new`,
+			);
+			const title = container.querySelector<HTMLInputElement>("input[required]")!;
+			const create = findButton("Create")!;
+			expect(create.disabled).toBe(true);
+			expect(document.activeElement).toBe(title);
+			await act(async () => setNativeInputValue(title, "   "));
+			expect(create.disabled).toBe(true);
+			await act(async () => setNativeInputValue(title, "Security review"));
+			expect(create.disabled).toBe(false);
+		});
+	}
+
+	it("keeps a decision title on declined navigation, Cancel and Escape and lets a reverted edit close", async () => {
+		let cancels = 0;
+		let prompts = 0;
+		window.confirm = () => { prompts++; return false; };
+		globalThis.fetch = (async () => Response.json(["Proposed", "Accepted"])) as unknown as typeof fetch;
+		const record: Decision = { id: "decision-1", title: "Use traces", date: "2026-01-01", status: "Proposed", context: "", decision: "", consequences: "", rawContent: "" };
+		await mount(<><a href="/tasks">Tasks</a><DecisionEditor record={record} onCancel={() => { cancels++; }} onSaved={() => {}} /></>, "/decisions/1");
+		const title = container.querySelector<HTMLInputElement>("input[required]")!;
+		await act(async () => setNativeInputValue(title, "Keep this title"));
+		await act(async () => {
+			container.querySelector<HTMLAnchorElement>('a[href="/tasks"]')!.click();
+			findButton("Cancel")!.click();
+			title.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+		});
+		expect(prompts).toBe(3);
+		expect(cancels).toBe(0);
+		expect(title.value).toBe("Keep this title");
+		await act(async () => setNativeInputValue(title, record.title));
+		await act(async () => findButton("Cancel")!.click());
+		expect(prompts).toBe(3);
+		expect(cancels).toBe(1);
+	});
+
+	it("switches shared record lists in place and asks before leaving unsaved Markdown", async () => {
+		await act(async () => {
+			root?.render(
+				<ThemeProvider>
+					<MemoryRouter basename="/workspace" initialEntries={["/workspace/documentation/new"]}>
+						<WorkspaceProvider projects={[]}>
+							<BrowserAccessProvider workspaceRecords>
+								<WorkspaceNavigation collapsed={false}>{null}</WorkspaceNavigation>
+								<Routes>
+									<Route path="documentation/:id" element={<DocumentationDetail refreshVersion={0} onRefreshData={async () => {}} onDependencyCleanup={() => {}} />} />
+									<Route path="documentation" element={<DocumentationIndex docs={[]} isLoading={false} onRetry={() => {}} />} />
+									<Route path="decisions" element={<DecisionLog decisions={[]} statuses={[]} />} />
+								</Routes>
+							</BrowserAccessProvider>
+						</WorkspaceProvider>
+					</MemoryRouter>,
+				</ThemeProvider>
+			);
+		});
+		const docs = container.querySelector<HTMLAnchorElement>('nav a[href="/workspace/documentation"]')!;
+		const decisions = container.querySelector<HTMLAnchorElement>('nav a[href="/workspace/decisions"]')!;
+		const body = container.querySelector<HTMLElement>('[role="textbox"][aria-label="Document text"]')!;
+		await act(async () => {
+			const paste = new window.Event("paste", { bubbles: true, cancelable: true });
+			Object.defineProperty(paste, "clipboardData", {
+				value: {
+					files: [],
+					items: [],
+					getData: (type: string) => type === "text/html" ? "<p>Keep this text</p>" : "Keep this text",
+				},
+			});
+			body.dispatchEvent(paste);
+		});
+		let prompts = 0;
+		window.confirm = () => {
+			prompts++;
+			return prompts === 2;
+		};
+		await act(async () => decisions.click());
+		expect(prompts).toBe(1);
+		expect(body.isConnected).toBe(true);
+		expect(body.textContent).toBe("Keep this text");
+
+		await act(async () => decisions.click());
+		expect(decisions.getAttribute("aria-current")).toBe("page");
+		expect(container.querySelector('a[href="/workspace/decisions/new"]')).toBeTruthy();
+		await act(async () => docs.click());
+		expect(docs.getAttribute("aria-current")).toBe("page");
+		expect(container.querySelector('a[href="/workspace/documentation/new"]')).toBeTruthy();
+		expect(prompts).toBe(2);
+	});
+
 	it("uploads pasted images into MarkdownEditor, toggles Write/Split/Preview, and guards dirty beforeunload", async () => {
 		let uploads = 0;
 		globalThis.fetch = (async (input) => {
@@ -646,8 +840,10 @@ describe("Backlog 2.0 Web UI docs, decisions, assets, and governance", () => {
 		}
 
 		await mount(<Harness />);
-		const textarea = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Body"]')!;
-		expect(textarea.value).toBe("Intro");
+		const inputs = container.querySelectorAll<HTMLElement>('[aria-label="Body"]');
+		expect(inputs).toHaveLength(1);
+		const editor = inputs[0]!;
+		expect(editor.textContent).toBe("Intro");
 
 		const file = new File([new Uint8Array([1, 2, 3, 4])], "sketch.png", { type: "image/png" });
 		await act(async () => {
@@ -655,13 +851,11 @@ describe("Backlog 2.0 Web UI docs, decisions, assets, and governance", () => {
 			Object.defineProperty(pasteEvent, "clipboardData", {
 				value: { files: [file], items: [] },
 			});
-			textarea.dispatchEvent(pasteEvent);
+			editor.dispatchEvent(pasteEvent);
 		});
 
 		expect(uploads).toBe(1);
-		expect(container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Body"]')?.value).toContain(
-			"![sketch](assets/sketch.png)",
-		);
+		expect(editor.textContent).toContain("![sketch](assets/sketch.png)");
 
 		// Switch to Preview mode and verify the uploaded asset renders as an <img> with /assets/sketch.png
 		await act(async () => findButton("Preview")?.click());
@@ -728,6 +922,9 @@ describe("Backlog 2.0 Web UI docs, decisions, assets, and governance", () => {
 				restoredCalled = true;
 				return Response.json({ success: true });
 			}
+			if (url.endsWith("/api/docs/doc-7/delete") && init?.method === "POST") {
+				return Response.json({ success: true, cleanedRecordIds: ["TASK-3"], notCleaned: [] });
+			}
 			if (url.endsWith("/api/docs/doc-7")) {
 				return Response.json(
 					restoredCalled || adoptedCalled
@@ -753,7 +950,7 @@ describe("Backlog 2.0 Web UI docs, decisions, assets, and governance", () => {
 			<Routes>
 				<Route
 					path="/documentation/:id/:title?"
-					element={<DocumentationDetail refreshVersion={0} onRefreshData={async () => {}} />}
+					element={<DocumentationDetail refreshVersion={0} onRefreshData={async () => {}} onDependencyCleanup={() => {}} />}
 				/>
 			</Routes>,
 			"/documentation/file?path=notes.md",
@@ -771,7 +968,7 @@ describe("Backlog 2.0 Web UI docs, decisions, assets, and governance", () => {
 			<Routes key="archived-session">
 				<Route
 					path="/documentation/:id/:title?"
-					element={<DocumentationDetail key="archived-doc" refreshVersion={1} onRefreshData={async () => {}} />}
+					element={<DocumentationDetail key="archived-doc" refreshVersion={1} onRefreshData={async () => {}} onDependencyCleanup={() => {}} />}
 				/>
 			</Routes>,
 			"/documentation/7/notes",
@@ -780,9 +977,49 @@ describe("Backlog 2.0 Web UI docs, decisions, assets, and governance", () => {
 		expect(findButton("Delete")).toBeTruthy();
 		await act(async () => findButton("Restore")?.click());
 		expect(restoredCalled).toBe(true);
+
+		// Delete the archived doc-7 in another session: the page reports the records that lost their link.
+		restoredCalled = false;
+		const reported: unknown[] = [];
+		await mount(
+			<Routes key="delete-session">
+				<Route
+					path="/documentation/:id/:title?"
+					element={
+						<DocumentationDetail
+							key="deleted-doc"
+							refreshVersion={2}
+							onRefreshData={async () => {}}
+							onDependencyCleanup={(id, report) => reported.push([id, report])}
+						/>
+					}
+				/>
+			</Routes>,
+			"/documentation/7/notes",
+		);
+		await act(async () => findButton("Delete")?.click());
+		expect(reported).toEqual([["doc-7", { success: true, cleanedRecordIds: ["TASK-3"], notCleaned: [] }]]);
 	});
 
-	it("renders decision lineage, supersedes via modal, and filters workspace project scopes", async () => {
+	it.each(["api", "store"])("checks the answer owner in an old link when %s uses the same IDs", async (owner) => {
+		const decision: Decision = {
+			id: "decision-1", title: "Use UTC", date: "2026-01-01", status: "accepted",
+			context: "", decision: "", consequences: "", rawContent: "",
+			sourceQuestion: { taskId: "TASK-1", index: 1 }, sourceProject: owner,
+		};
+		globalThis.fetch = (async (input) =>
+			Response.json(String(input).endsWith("/api/decision-statuses") ? ["proposed", "accepted"] : decision)) as typeof fetch;
+		await mount(
+			<Routes>
+				<Route path="/decisions/:id/:title?"
+					element={<DecisionDetail decisions={[decision]} onRefreshData={async () => {}} onDependencyCleanup={() => {}} />} />
+			</Routes>,
+			"/decisions/1/use-utc?fromQuestion=api%3A%3ATASK-1%23q1",
+		);
+		expect(container.textContent?.includes(decision.title)).toBe(owner === "api");
+	});
+
+	it("renders decision lineage and supersedes via the modal", async () => {
 		let supersedePayload: unknown = null;
 		const oldDecision: DecisionWithDetail = {
 			id: "decision-1",
@@ -848,7 +1085,7 @@ describe("Backlog 2.0 Web UI docs, decisions, assets, and governance", () => {
 			<Routes>
 				<Route
 					path="/decisions/:id/:title?"
-					element={<DecisionDetail decisions={[oldDecision]} onRefreshData={async () => {}} />}
+					element={<DecisionDetail decisions={[oldDecision]} onRefreshData={async () => {}} onDependencyCleanup={() => {}} />}
 				/>
 			</Routes>,
 			"/decisions/1/use-sqlite",
@@ -871,17 +1108,243 @@ describe("Backlog 2.0 Web UI docs, decisions, assets, and governance", () => {
 
 		expect(supersedePayload).toEqual({ title: "Use Postgres" });
 		expect(container.querySelector("h1")?.textContent).toBe("Use Postgres");
+	});
 
-		const scopedDecisions: DecisionWithDetail[] = [
-			{ ...oldDecision, projectScope: { id: ".", treePath: ".", projectName: "Workspace" } },
-			{ ...newDecision, projectScope: { id: "api", treePath: "api", projectName: "API Service" } },
+	it("keeps the owner's records first and keeps matching IDs, folder names and new records in their own project", async () => {
+		const own = { id: ".", treePath: ".", projectName: "Commerce" };
+		const api = { id: "api", treePath: "api", projectName: "API Service" };
+		const docs: DocumentWithDetail[] = [
+			{ id: "doc-1", title: "API Guide", path: "ops/guide.md", createdDate: "2026-03-01", rawContent: "", projectScope: api },
+			{ id: "doc-1", title: "Team Charter", path: "ops/charter.md", createdDate: "2026-01-01", rawContent: "", projectScope: own },
+			{ id: "doc-2", title: "Handbook", path: "handbook.md", createdDate: "2026-02-01", rawContent: "", projectScope: own },
 		];
-		await mount(
-			<DecisionLog decisions={scopedDecisions} statuses={["proposed", "accepted", "superseded"]} />,
-			"/decisions",
+		const decision = {
+			id: "decision-1", status: "accepted", date: "2026-01-01", context: "", decision: "", consequences: "", rawContent: "",
+		};
+		const decisions = [
+			{ ...decision, title: "API Policy", date: "2026-02-01", projectScope: api, supersededBy: "decision-2", status: "superseded" },
+			{ ...decision, title: "Return Policy", projectScope: own },
+		];
+		const renderIndex = async (route: string, node: ReactNode) => {
+			await act(async () => {
+				root?.render(
+					<ThemeProvider>
+						<BrowserAccessProvider workspaceRecords projectId="commerce">
+							<MemoryRouter key={route} basename="/projects/commerce" initialEntries={[`/projects/commerce/${route}`]}>
+								{node}
+							</MemoryRouter>
+						</BrowserAccessProvider>
+					</ThemeProvider>,
+				);
+			});
+		};
+		const headings = () => [...container.querySelectorAll("h2")].map((heading) => heading.textContent);
+		const findRecord = (title: string) =>
+			[...container.querySelectorAll("a")].find((item) => item.textContent?.includes(title));
+		const chooseProject = async (value: string) => {
+			const filter = container.querySelector<HTMLSelectElement>('select[aria-label="Project scope"]')!;
+			await act(async () => {
+				filter.value = value;
+				filter.dispatchEvent(new window.Event("change", { bubbles: true }));
+			});
+		};
+		// New creates the record in the project the list is filtered to, so it opens that project's own new-record page.
+		const newRecordHref = (label: string) =>
+			[...container.querySelectorAll("a")].find((link) => link.textContent === label)?.getAttribute("href");
+		await renderIndex("documentation", <DocumentationIndex docs={docs} isLoading={false} onRetry={() => {}} />);
+		expect(findRecord("Team Charter")?.getAttribute("href")).toBe("/projects/commerce/documentation/1/team-charter");
+		expect(findRecord("API Guide")?.getAttribute("href")).toBe("/projects/api/documentation/1/api-guide");
+		expect(headings()).toEqual([expect.stringContaining(own.projectName), expect.stringContaining(api.projectName)]);
+		const folders = [...container.querySelectorAll<HTMLButtonElement>("h3 button")].filter((item) =>
+			item.textContent?.includes("ops"),
+		);
+		expect(folders).toHaveLength(2);
+		await act(async () => folders[0]!.click());
+		expect(findRecord("Team Charter")?.closest("[hidden]")).toBeTruthy();
+		expect(findRecord("API Guide")?.closest("[hidden]")).toBeNull();
+		expect(container.querySelector('select[aria-label="Project scope"]')).toBeTruthy();
+		expect(newRecordHref("New doc")).toBe("/projects/commerce/documentation/new");
+		await chooseProject("api");
+		expect(findRecord("Handbook")).toBeUndefined();
+		expect(findRecord("API Guide")).toBeTruthy();
+		expect(newRecordHref("New doc")).toBe("/projects/api/documentation/new");
+		await renderIndex(
+			"decisions",
+			<DecisionLog decisions={decisions} statuses={["proposed", "accepted", "superseded"]} />,
 		);
 		expect(container.querySelector('select[aria-label="Project scope"]')).toBeTruthy();
-		expect(container.querySelector('a[href^="/projects/api/decisions/2"]')).toBeTruthy();
+		expect(findRecord("Return Policy")?.getAttribute("href")).toBe("/projects/commerce/decisions/1/return-policy");
+		expect(findRecord("API Policy")?.getAttribute("href")).toBe("/projects/api/decisions/1/api-policy");
+		expect(findRecord("decision-2")?.getAttribute("href")).toStartWith("/projects/api/decisions/2");
+		expect(headings()).toEqual([expect.stringContaining(own.projectName), expect.stringContaining(api.projectName)]);
+		expect(newRecordHref("New decision")).toBe("/projects/commerce/decisions/new");
+		await chooseProject("api");
+		expect(newRecordHref("New decision")).toBe("/projects/api/decisions/new");
+		await chooseProject(".");
+		expect(newRecordHref("New decision")).toBe("/projects/commerce/decisions/new");
+	});
+
+	it("links the owner's task IDs in its own documents to the task's page, from the text and from the editor", async () => {
+		const task = (id: string, title: string) => ({
+			id, title, status: "To Do", assignee: [], labels: [], dependencies: [], createdDate: "2026-12-01",
+		});
+		const tasksByOverview: Record<string, ReturnType<typeof task>[]> = {
+			"/projects/@root/api/overview": [task("ORB-1", "Roll out the cluster")],
+			"/projects/commerce/api/overview": [task("COM-1", "Open the storefront")],
+		};
+		const doc: DocumentWithDetail = {
+			id: "doc-1", title: "Orbit overview", path: "doc-1 - Orbit-overview.md", createdDate: "2026-12-01",
+			rawContent: "Related rollout task: [[ORB-1]], also ORB-1. Storefront: COM-1.",
+		};
+		const requests: string[] = [];
+		globalThis.fetch = (async (input) => {
+			const { pathname, search } = new URL(String(input), "http://localhost");
+			requests.push(pathname + search);
+			if (pathname.endsWith("/api/record-index")) return Response.json({ docs: [doc], decisions: [], statuses: [] });
+			if (pathname.endsWith("/api/docs/doc-1")) return Response.json(doc);
+			// The Overview's read of a project, which the sidebar also makes: its counts and, with its records, its tasks.
+			const tasks = tasksByOverview[pathname];
+			if (tasks) return Response.json({ projectName: "Orbit", openTasks: tasks.length, tasks });
+			return Response.json({}, { status: 404 });
+		}) as typeof fetch;
+		let pageLoads = 0;
+		const openDocument = async ({ projectId, query = "", rootHasBacklog = true }: {
+			projectId?: string;
+			query?: string;
+			rootHasBacklog?: boolean;
+		} = {}) => {
+			const base = projectId ? `/projects/${projectId}` : "/workspace";
+			const page = ++pageLoads;
+			await act(async () => {
+				root?.render(
+					// Each call loads a fresh page: the workspace provider reads its root name only when it mounts.
+					<ThemeProvider key={page}>
+						<WorkspaceProvider
+							rootName={rootHasBacklog ? "Orbit" : undefined}
+							projects={[{ id: "commerce", path: "./commerce", isSuperproject: true }]}
+						>
+							<MemoryRouter basename={base} initialEntries={[`${base}/documentation/1${query}`]}>
+								<BrowserAccessProvider workspaceRecords projectId={projectId}>
+									<WorkspaceRecords onDependencyCleanup={() => {}} />
+								</BrowserAccessProvider>
+							</MemoryRouter>
+						</WorkspaceProvider>
+					</ThemeProvider>,
+				);
+			});
+			// The records, then the document, arrive in turn.
+			for (let step = 0; step < 5; step++) await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+		};
+		const taskLinks = (id: string) =>
+			[...container.querySelectorAll<HTMLAnchorElement>(".wmde-markdown a")].filter((link) => link.textContent === id);
+		// Compare addresses, never elements: printing a failed comparison of DOM elements does not finish.
+		const taskHrefs = (id: string) => taskLinks(id).map((link) => link.getAttribute("href"));
+		const rootTaskPage = "/projects/@root/board/ORB-1/roll-out-the-cluster";
+
+		await openDocument();
+		expect(taskHrefs("ORB-1")).toEqual([rootTaskPage, rootTaskPage]);
+		expect(taskHrefs("COM-1")).toEqual([]);
+		// The records router has no task routes, so a plain click is left to the browser, which loads the task's page.
+		let followed: boolean | undefined;
+		document.addEventListener("click", (event) => {
+			followed = !event.defaultPrevented;
+			event.preventDefault();
+		}, { once: true });
+		await act(async () => taskLinks("ORB-1")[0]!.click());
+		expect(followed).toBe(true);
+
+		// A parent project's records link its own tasks only.
+		await openDocument({ projectId: "commerce" });
+		expect(taskHrefs("COM-1")).toEqual(["/projects/commerce/board/COM-1/open-the-storefront"]);
+		expect(taskHrefs("ORB-1")).toEqual([]);
+
+		// A workspace root without its own Backlog project has no tasks to read: its document still opens, unlinked.
+		requests.length = 0;
+		await openDocument({ rootHasBacklog: false });
+		expect(container.querySelector(".wmde-markdown")?.textContent).toContain("Related rollout task");
+		expect(taskHrefs("ORB-1")).toEqual([]);
+		expect(requests.filter((request) => request.startsWith("/projects/@root/api/overview"))).toEqual([]);
+
+		await openDocument({ query: "?edit=true" });
+		const mark = container.querySelector<HTMLElement>('.cm-record-link[data-record-id="ORB-1"]')!;
+		// Cmd or Ctrl click in the editor opens this address in a new tab.
+		expect(mark.dataset.recordHref).toBe(rootTaskPage);
+		await act(async () => mark.dispatchEvent(new window.MouseEvent("mouseover", { bubbles: true })));
+		const cardLinks = [...container.querySelectorAll<HTMLAnchorElement>("a")].filter((link) =>
+			link.textContent?.startsWith("Open in"),
+		);
+		expect(cardLinks.map((link) => [link.textContent?.trim(), link.getAttribute("href")])).toEqual([
+			["Open in new tab↗", rootTaskPage],
+		]);
+		// Reading the task list (/api/tasks) would create the owner's missing backlog folders.
+		expect(requests.filter((path) => path.endsWith("/api/tasks"))).toEqual([]);
+	});
+
+	it("opens return links and the source question in a parent project using its remembered layout", async () => {
+		localStorage.setItem("backlog.tasks.layout", "flow");
+		const record: Decision = {
+			id: "decision-1", title: "Stock", status: "Accepted", date: "2026-01-01",
+			context: "", decision: "", consequences: "", rawContent: "",
+			sourceQuestion: { taskId: "COM-1", index: 2 },
+		};
+		await mount(
+			<BrowserAccessProvider workspaceRecords projectId="commerce">
+				<DecisionPageLayout outlineKey="decision-1" record={{...record, referencedBy: {
+					tasks: [{ id: "COM-1", title: "Check orders", status: "Done", relation: "explicit" }],
+					documents: [], decisions: [],
+				}}} title={record.title} status={record.status}>{record.context}</DecisionPageLayout>
+			</BrowserAccessProvider>, "/decisions/1",
+		);
+		expect(container.querySelector('a[href="/projects/commerce/flow/COM-1/check-orders"]')).toBeTruthy();
+		expect(container.querySelector('a[href="/projects/commerce/flow/COM-1#q2"]')?.textContent).toBe("commerce::COM-1#q2");
+	});
+
+	it("opens the owning record from a task, Markdown and the return links after a workspace move", async () => {
+		const task: Task = {
+			id: "TASK-12",
+			title: "Migrate storage layer",
+			status: "In Progress",
+			assignee: [],
+			createdDate: "2026-01-10",
+			labels: [],
+			dependencies: [],
+			decisions: [".::decision-1"],
+			documentation: [".::doc-2#export"],
+			references: ["ops::doc-2", "src/index.ts"],
+			description: "See [[.::doc-2]] and ops::decision-1.",
+		};
+		const detail: TaskDetail = {
+			...toTaskDetail(task, { tasks: [task], archivedTasks: [], statuses: ["To Do", "In Progress", "Done"] }),
+			resolvedDecisions: [{ id: ".::decision-1", title: "Use SQLite", status: "accepted" }],
+			resolvedDocuments: [{ id: ".::doc-2", selector: ".::doc-2", title: "Storage guide" }],
+		};
+		await mount(
+			<BrowserAccessProvider projectId="api"><TaskDetails task={detail} onClose={() => {}} /></BrowserAccessProvider>,
+			"/tasks/TASK-12",
+		);
+		const destinations = () => [...container.querySelectorAll("a")].map((link) => link.getAttribute("href"));
+		expect(destinations()).toEqual(expect.arrayContaining([
+			"/workspace/decisions/1/use-sqlite",
+			"/workspace/documentation/2/storage-guide#export",
+			"/projects/ops/documentation/2",
+			"/workspace/documentation/2",
+			"/projects/ops/decisions/1",
+		]));
+		await mount(
+			<BrowserAccessProvider workspaceRecords>
+				<RecordBacklinksSection referencedBy={{
+					tasks: [{ id: "api::TASK-12", title: task.title, status: task.status, relation: "explicit" }],
+					documents: [{id:"api::doc-1",selector:"api::doc-1",title:"Notes"}],
+					decisions: [{id:"ops::decision-1",title:"Replicas",status:"accepted"}],
+				}} />
+			</BrowserAccessProvider>,
+			"/documentation/2",
+		);
+		expect(destinations()).toEqual([
+			"/projects/api/tasks/TASK-12/migrate-storage-layer",
+			"/projects/api/documentation/1/notes",
+			"/projects/ops/decisions/1/replicas",
+		]);
 	});
 
 	it("surfaces governing decisions and supersession warnings with active successor link on TaskDetails", async () => {
