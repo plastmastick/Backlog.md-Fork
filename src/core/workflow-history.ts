@@ -53,7 +53,7 @@ export function projectHistory(
 			consumed.add(event);
 		}
 	}
-	const events = history.filter((event) => !consumed.has(event));
+	const events = [...history];
 	const firstTransition = events.find((event) => event.status);
 	const tail = legacy.at(-1);
 	// An unrelated manual edit can leave a stale prefix. Start measurements at the next observed change.
@@ -67,8 +67,9 @@ export function projectHistory(
 	legacy.forEach(({ status, enteredAt, initial }, i) => {
 		const stage = Array.isArray(raw) ? raw[i] : undefined;
 		const index = Number.isSafeInteger(stage?.workflow_index) && stage.workflow_index >= 0 ? stage.workflow_index : i;
-		const current = events[index];
-		const combined = stage?.with_checklist === true && current && !current.status;
+		// Split checklist positions count restored visits, not pending duplicate commands.
+		const current = stage?.with_checklist === true ? events.filter((event) => !consumed.has(event))[index] : undefined;
+		const combined = current && !current.status;
 		const match = matches.get(i);
 		const from = stage?.from ?? match?.from ?? legacy[i - 1]?.status;
 		const restored: StoredEvent = {
@@ -90,7 +91,15 @@ export function projectHistory(
 			}
 		}
 		oldEvents.add(restored);
-		events.splice(index, combined ? 1 : 0, restored);
+		// A match refines a workflow command in place. Only missing visits need insertion.
+		if (match) {
+			events[events.indexOf(match)] = restored;
+			if (combined) events.splice(events.indexOf(current), 1);
+		} else if (combined) {
+			events[events.indexOf(current)] = restored;
+		} else {
+			events.splice(index, 0, restored);
+		}
 	});
 	// A second-only command cannot precede the precise visit it follows in that second.
 	const times = new Map<StoredEvent, number>();

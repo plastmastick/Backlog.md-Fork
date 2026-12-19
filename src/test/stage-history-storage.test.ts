@@ -179,6 +179,49 @@ workflow_history:
 		]);
 	});
 
+	it.each([false, true])("keeps second-only commands before matched QA (matched start: %s)", async (matchedStart) => {
+		const path = join(core.fs.tasksDir, "task-7 - Sample.md");
+		const start = "2025-02-01T10:00:00.100Z";
+		const end = "2025-02-01T10:00:00.700Z";
+		const legacy = [
+			...(matchedStart ? [{ status: "Ready", entered_at: start, initial: true }] : []),
+			{ status: "QA", entered_at: end },
+		];
+		const commands = [
+			...(matchedStart ? [{ at: CREATED, status: "Ready" }] : []),
+			{ at: CREATED, status: "DEV" },
+			{ at: CREATED, checked: { ac: [1] } },
+			{ at: CREATED, from: "DEV", status: "QA" },
+		];
+		await Bun.write(
+			path,
+			`---
+id: TASK-7
+title: Sample
+status: QA
+created_date: '${start}'
+status_history: ${JSON.stringify(legacy)}
+workflow_history: ${JSON.stringify(commands)}
+---
+`,
+		);
+		const task = parseTask(await Bun.file(path).text());
+		expect(task.workflowHistory?.map((e) => e.status)).toEqual(commands.map((e) => e.status));
+		expect(task.statusHistory).toEqual([
+			...(matchedStart ? [{ status: "Ready", enteredAt: start, initial: true as const }] : []),
+			{ status: "DEV", enteredAt: matchedStart ? start : new Date(CREATED).toISOString() },
+			{ status: "QA", enteredAt: end },
+		]);
+		const metrics = calculateStageDurations(task, Date.parse(end) + 500);
+		expect(metrics.current).toEqual({ status: "QA", milliseconds: 500 });
+		expect(metrics.closed.at(-1)).toEqual({ status: "DEV", milliseconds: matchedStart ? 600 : 700 });
+		expect(metrics.incompleteHistory).toBe(!matchedStart);
+		await core.updateTaskFromInput(task.id, { description: "Body" }, false);
+		const saved = await Bun.file(path).text();
+		expect(parseTask(saved).statusHistory).toEqual(task.statusHistory);
+		expect(parseMarkdown(saved).frontmatter.workflow_history).toEqual(commands);
+	});
+
 	it("keeps split and matched checklist numbers on one visit across saves", async () => {
 		const path = join(core.fs.tasksDir, "task-7 - Sample.md");
 		await Bun.write(
