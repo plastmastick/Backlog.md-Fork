@@ -141,6 +141,69 @@ workflow_history:
 		expect(calculateStageDurations(task)).toMatchObject({ incompleteHistory: true, ideaToStart: null });
 	});
 
+	it("keeps a second-only QA transition after the precise DEV visit it follows", async () => {
+		const at = "2025-02-01T10:00:00.100Z";
+		const path = join(core.fs.tasksDir, "task-7 - Sample.md");
+		await Bun.write(
+			path,
+			`---
+id: TASK-7
+title: Sample
+status: QA
+created_date: '${at}'
+status_history: [{status: DEV, entered_at: '${at}', initial: true}]
+workflow_history:
+  - {at: '${CREATED}', status: DEV}
+  - {at: '${CREATED}', from: DEV, status: QA}
+---
+`,
+		);
+		const task = parseTask(await Bun.file(path).text());
+		expect(task.workflowHistory?.map((e) => e.status)).toEqual(["DEV", "QA"]);
+		expect(task.workflowHistory?.map((e) => e.at)).toEqual([at, at]);
+		expect(task.statusHistory).toEqual([
+			{ status: "DEV", enteredAt: at, initial: true },
+			{ status: "QA", enteredAt: at },
+		]);
+		expect(calculateStageDurations(task, Date.parse(at) + 500)).toMatchObject({
+			incompleteHistory: false,
+			ideaToStart: 0,
+			current: { status: "QA", milliseconds: 500 },
+		});
+		await core.updateTaskFromInput(task.id, { description: "Body" }, false);
+		const saved = await Bun.file(path).text();
+		expect(parseTask(saved).statusHistory).toEqual(task.statusHistory);
+		expect(parseMarkdown(saved).frontmatter.workflow_history).toEqual([
+			{ at: CREATED, status: "DEV" },
+			{ at: CREATED, from: "DEV", status: "QA" },
+		]);
+	});
+
+	it("keeps split and matched checklist numbers on one visit across saves", async () => {
+		const path = join(core.fs.tasksDir, "task-7 - Sample.md");
+		await Bun.write(
+			path,
+			`---
+id: TASK-7
+title: Sample
+status: DEV
+status_history: [{status: DEV, entered_at: '2025-02-01T10:00:00.100Z', with_checklist: true}]
+workflow_history:
+  - {at: '${CREATED}', checked: {ac: [1]}, unchecked: {dod: [3]}}
+  - {at: '${CREATED}', status: DEV, checked: {ac: [2]}, unchecked: {dod: [3, 4]}}
+---
+`,
+		);
+		const task = parseTask(await Bun.file(path).text());
+		expect(task.workflowHistory).toEqual([
+			{ at: "2025-02-01T10:00:00.100Z", status: "DEV", checked: { ac: [1, 2] }, unchecked: { dod: [3, 4] } },
+		]);
+		await core.updateTaskFromInput(task.id, { status: "In Progress" }, false);
+		const saved = parseTask(await Bun.file(path).text());
+		expect(saved.workflowHistory).toHaveLength(2);
+		expect(saved.workflowHistory?.[0]).toEqual(task.workflowHistory?.[0]);
+	});
+
 	it("records the same creation instant in numeric and UUID Markdown", async () => {
 		const numeric = await core.createTaskFromInput({ title: "Numeric card" }, false);
 		const queued = await core.createUuidTaskFromInput({ title: "Queued card" });

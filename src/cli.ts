@@ -1130,7 +1130,9 @@ program.hook("preAction", async (root, command) => {
 addHelpSchema(program.command("init [projectName]"), {
 	arguments: [{ name: "projectName", description: "Project name (prompted in interactive terminals when omitted)" }],
 	notes: [
-		"Creates or updates the Backlog directory and config.yml. Set manage_agent_instructions: false in YAML to leave AGENTS.md and CLAUDE.md untouched.",
+		"Creates or updates the Backlog directory and config.yml.",
+		"By default, writes AGENTS.md (plus CLAUDE.md when already present) without prompting.",
+		"Set manage_agent_instructions: false in YAML to leave both files untouched on re-init.",
 	],
 	examples: [
 		'backlog init "My Project" --defaults',

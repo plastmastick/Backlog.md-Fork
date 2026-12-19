@@ -73,22 +73,31 @@ export function projectHistory(
 		const from = stage?.from ?? match?.from ?? legacy[i - 1]?.status;
 		const restored: StoredEvent = {
 			...match,
-			...(combined && current),
 			at: enteredAt,
 			status,
 			...(initial && { initial }),
 			...(typeof from === "string" && { from }),
 		};
+		if (combined) {
+			for (const action of ["checked", "unchecked"] as const) {
+				const split = current[action];
+				if (!split) continue;
+				const other = match?.[action];
+				restored[action] = itemNumbers(
+					[...new Set([...(split.ac ?? []), ...(other?.ac ?? [])])],
+					[...new Set([...(split.dod ?? []), ...(other?.dod ?? [])])],
+				);
+			}
+		}
 		oldEvents.add(restored);
 		events.splice(index, combined ? 1 : 0, restored);
 	});
-	// A second-only checklist has a known position, not a millisecond instant.
+	// A second-only command cannot precede the precise visit it follows in that second.
 	const times = new Map<StoredEvent, number>();
 	let previousTime = 0;
 	for (const event of events) {
 		let time = Date.parse(event.at);
-		if (!event.status && !event.at.includes(".") && Math.floor(previousTime / 1000) === time / 1000)
-			time = previousTime;
+		if (!event.at.includes(".") && Math.floor(previousTime / 1000) === time / 1000) time = previousTime;
 		times.set(event, time);
 		previousTime = time;
 	}
@@ -102,12 +111,20 @@ export function projectHistory(
 		if (last?.status === "Draft" && !event.from) visits.length = 0;
 		visits.push({
 			status: event.status,
-			enteredAt: new Date(event.at).toISOString(),
+			enteredAt: new Date(times.get(event) ?? event.at).toISOString(),
 			...(event.initial && { initial: true }),
 		});
 	}
 	return {
-		workflowHistory: events.length ? events.map(({ initial: _, ...event }) => event) : undefined,
+		workflowHistory: events.length
+			? events.map((source) => {
+					const { initial: _, ...event } = source;
+					const time = times.get(source);
+					// Branch merging sorts the projection again. Keep the same lower bound there.
+					if (time !== undefined && time > Date.parse(event.at)) event.at = new Date(time).toISOString();
+					return event;
+				})
+			: undefined,
 		statusHistory: validateStageHistory(visits, status),
 	};
 }

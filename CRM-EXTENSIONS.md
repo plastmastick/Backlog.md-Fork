@@ -26,6 +26,8 @@
 
 Код: [запуск](src/cli.ts), [миграция](src/core/upgrade-v1.ts), [настройки](src/file-system/config-serialization.ts). Проверка из корня форка с Bun 1.5.0 и установленными зависимостями: `bun test --isolate --timeout=10000 src/test/cli-upgrade-v1.test.ts src/test/agent-instructions.test.ts`. Сценарий CRM сравнивает Markdown, YAML и инструкции после двух запусков на синтетической копии.
 
+Справка `backlog init --help` описывает запись `AGENTS.md` и существующего `CLAUDE.md` без запроса и отключение этой записи при повторном `init`. Проверка [CLI](src/cli.ts): `bun test --isolate src/test/cli-init-create.test.ts -t "zero-prompt"`.
+
 ## Роли Участников
 
 **Цель:** хранить автора, аналитика, разработчика и тестировщика отдельно от штатного исполнителя задачи.
@@ -149,6 +151,8 @@ board_projects:
 В `workflow_history` одна команда даёт одну запись: вход в статус и отметки AC/DoD (`checked`, `unchecked`, номера `ac` и `dod`) хранятся вместе. Старый `status_history` остаётся историческим префиксом без дописывания. При чтении `workflow_index`, `with_checklist` и `from` восстанавливают разделённые команды. Перевод в черновик сохраняет события, но после повышения длительности отсчитываются с нового входа на доску. API возвращает объединённую `workflowHistory` и входы в статусы `statusHistory`.
 
 Совпадения одного статуса сопоставляются один к одному. Внутри секунды сначала резервируются точные совпадения миллисекунд, затем записи с точностью до секунды получают оставшиеся старые входы по порядку. Сохраняются точное время и `initial` старого входа. Для разных статусов сохраняются оба события, при равном времени старое идёт первым. Например, для DEV в `.100`, Review в `.300` и DEV в `.700` две секундные команды DEV с AC1 и AC2 относятся к первому и второму входу соответственно. Отдельный переход в `.900` не поглощается.
+
+Если после DEV в `.100` следует QA с точностью до той же секунды, для расчёта берётся нижняя граница `.100`: порядок сохраняется, измеренный интервал равен нулю. Исходная секундная запись не меняется. Если отметки есть и в разделённой команде, и в совпавшем переходе, номера объединяются без повторов отдельно для AC и DoD, установки и снятия отметок. См. [совмещение](src/core/workflow-history.ts) и [проверки повторной записи](src/test/stage-history-storage.test.ts).
 
 Реализация: `src/core/{task-flow,workflow-history,backlog}.ts`, `src/markdown/{parser,serializer}.ts`, `src/server/task-rows.ts`, `src/web/components/{TaskSession,TaskProperties,TaskDetails,TaskFlowView,Board}.tsx`, `src/ui/board.ts`. Проверки: `task-workflow-history.test.ts`, `stage-history-storage.test.ts`, `content-store.test.ts`, `server-board-projects.test.ts`, `web-tasks-page.test.tsx`, `tui-app-shell.test.ts`.
 
