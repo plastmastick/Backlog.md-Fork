@@ -28,6 +28,8 @@
 
 Справка `backlog init --help` описывает запись `AGENTS.md` и существующего `CLAUDE.md` без запроса и отключение этой записи при повторном `init`. Проверка [CLI](src/cli.ts): `bun test --isolate src/test/cli-init-create.test.ts -t "zero-prompt"`.
 
+При обходе рабочего пространства `workspace list`, `task flow` и `overview` не запускают миграцию и не добавляют `data_schema_version` в конфигурацию просматриваемых проектов. См. [маршрутизацию CLI](src/cli.ts) и [проверку вложенных проектов](src/test/workspace-list.test.ts).
+
 ## Роли Участников
 
 **Цель:** хранить автора, аналитика, разработчика и тестировщика отдельно от штатного исполнителя задачи.
@@ -106,6 +108,8 @@ board_projects:
 **Где изменено:** [каталог](src/core/config-schema.ts), [правила задач](src/core/task-lifecycle.ts), [запись задач и повышение черновиков](src/core/backlog.ts), [отчёт и применение плана](src/core/board-project-report.ts), [запись с откатом](src/core/duplicate-task-repair.ts), [CLI](src/cli.ts), [проектный API](src/server/project.ts) и [маска ID](src/web/contexts/ProjectContext.tsx). Проверка разметки на синтетических карточках: `bun test --timeout=15000 src/test/cli-uuid-task-create.test.ts`. Дополнительные тесты: [API](src/test/server-board-projects.test.ts), [карточка](src/test/web-task-detail-deeplink.test.tsx) и [Settings](src/test/web-settings-save.test.tsx).
 
 ## Очередь Задач С UUID
+
+У каждой новой задачи время первого события и начального входа в статус совпадает с её собственным `created_date` до миллисекунд. Задачи с UUID и числовым номером могут создаваться в разные моменты. При сохранении новой карточки без истории [файловый слой](src/file-system/operations.ts) не разбирает её повторно. Проверка из корня форка: `bun test --isolate --timeout=15000 src/test/uuid-task-create.test.ts src/test/filesystem-task-cache.test.ts`.
 
 **Цель:** создавать задачи независимо в нескольких рабочих копиях, не резервируя один и тот же порядковый номер до публикации.
 

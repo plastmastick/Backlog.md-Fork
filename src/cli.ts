@@ -1112,11 +1112,14 @@ program.hook("preAction", async (root, command) => {
 	// Inventory must be read-only and applying its fingerprint must not migrate unrelated records.
 	const projectPlan = top.name() === "task" && ["project-report", "project-apply"].includes(command.name());
 	const workspaceList = top.name() === "workspace" && command.name() === "list";
+	const projectSelected = root.opts().project !== undefined;
+	// Workspace reports inspect checkouts without initializing or upgrading them.
+	const report = top.name() === "overview" || (top.name() === "task" && command.name() === "flow");
+	if (report && (projectSelected || (await findBacklogContext(cwd))?.kind === "workspace")) return;
 	const context =
 		top.name() === "doctor" || projectPlan || workspaceList
 			? await findBacklogContext(cwd)
 			: await prepareContext(cwd, openUI);
-	const projectSelected = root.opts().project !== undefined;
 	if (handlesWorkspace(top, command, projectSelected)) return;
 	if (projectSelected) {
 		process.env[BACKLOG_FORCE_PROJECT_ROOT_ENV] = "1";

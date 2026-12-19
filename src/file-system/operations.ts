@@ -1220,11 +1220,13 @@ export class FileSystem {
 		await this.writeRecordFile(filepath, content, existingTask ? loadedFromPath : undefined);
 		task.taskGeneration = taskGeneration;
 		if (loadedFromPath) task.filePath = filepath;
-		const persisted = parseTask(content);
-		task.workflowHistory = persisted.workflowHistory;
-		const persistedHistory = persisted.statusHistory;
-		if (persistedHistory) task.statusHistory = persistedHistory;
-		else delete task.statusHistory;
+		// A new record without either history has nothing to project back onto the caller.
+		if (originalContent || task.workflowHistory || task.statusHistory) {
+			const persisted = parseTask(content);
+			task.workflowHistory = persisted.workflowHistory;
+			if (persisted.statusHistory) task.statusHistory = persisted.statusHistory;
+			else delete task.statusHistory;
+		}
 		const persistedActivity =
 			activityHistory ??
 			existingTask?.activityHistory ??
