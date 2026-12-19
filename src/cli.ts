@@ -7,7 +7,6 @@ import { createInterface } from "node:readline/promises";
 import * as clack from "@clack/prompts";
 import { Command, Option, type OptionValues } from "commander";
 import blessed from "neo-neo-bblessed";
-import { refreshAgentInstructions } from "./agent-instructions.ts";
 import { runAdvancedConfigWizard } from "./commands/advanced-config-wizard.ts";
 import { type CompletionInstallResult, installCompletion, registerCompletionCommand } from "./commands/completion.ts";
 import { configureAdvancedSettings } from "./commands/configure-advanced-settings.ts";
@@ -855,15 +854,15 @@ const plainFlagInArgv = process.argv.includes("--plain");
 /** Upgrade before routing commands. Later instruction refreshes still happen only on UI and MCP startup.
  * Text and JSON commands keep standard output for their result. */
 async function prepareProject(root: string, startup?: "ui" | "mcp"): Promise<void> {
-	const upgrade = await upgradeV1Project(root);
-	if (!upgrade && !startup) return;
-	const { updated, failed } = upgrade ?? (await refreshAgentInstructions(root));
+	const upgrade = await upgradeV1Project(root, startup);
+	if (!upgrade) return;
+	const { updated, failed } = upgrade;
 	const printUpdated = startup === "ui" ? console.log : console.error;
-	if (upgrade && (upgrade.records || upgrade.changedConfig)) {
+	if (upgrade.records || upgrade.changedConfig) {
 		const count = `${upgrade.records} ${upgrade.records === 1 ? "record" : "records"}`;
 		printUpdated(`Upgraded Backlog 1.x data in ${root}: ${count}${upgrade.changedConfig ? " and config" : ""}.`);
 	}
-	if (upgrade?.pending) console.warn(upgrade.pending);
+	if (upgrade.pending) console.warn(upgrade.pending);
 	const cwd = process.cwd();
 	const cwdIsFilesystemRoot = dirname(cwd) === cwd;
 	// A file inside the working folder keeps a short path, as at a UI start in a project. Any other file is named
@@ -1112,8 +1111,11 @@ program.hook("preAction", async (root, command) => {
 	const cwd = await requireRuntimeCwd();
 	// Inventory must be read-only and applying its fingerprint must not migrate unrelated records.
 	const projectPlan = top.name() === "task" && ["project-report", "project-apply"].includes(command.name());
+	const workspaceList = top.name() === "workspace" && command.name() === "list";
 	const context =
-		top.name() === "doctor" || projectPlan ? await findBacklogContext(cwd) : await prepareContext(cwd, openUI);
+		top.name() === "doctor" || projectPlan || workspaceList
+			? await findBacklogContext(cwd)
+			: await prepareContext(cwd, openUI);
 	const projectSelected = root.opts().project !== undefined;
 	if (handlesWorkspace(top, command, projectSelected)) return;
 	if (projectSelected) {
@@ -1127,7 +1129,9 @@ program.hook("preAction", async (root, command) => {
 
 addHelpSchema(program.command("init [projectName]"), {
 	arguments: [{ name: "projectName", description: "Project name (prompted in interactive terminals when omitted)" }],
-	notes: ["Creates or updates the Backlog directory, config.yml, and AGENTS.md (plus CLAUDE.md when already present)."],
+	notes: [
+		"Creates or updates the Backlog directory and config.yml. Set manage_agent_instructions: false in YAML to leave AGENTS.md and CLAUDE.md untouched.",
+	],
 	examples: [
 		'backlog init "My Project" --defaults',
 		'backlog init "My Project" --defaults --no-git',
@@ -1581,8 +1585,9 @@ addHelpSchema(program.command("init [projectName]"), {
 				summaryLines.push(
 					`${label("Git integration:")} ${gitIntegrationDisabled ? muted("disabled (filesystem-only)") : good("enabled")}`,
 				);
+				const instructionFiles = initResult.agentInstructionResults.map((entry) => entry.fileName).join(", ");
 				summaryLines.push(
-					`${label("Agent instructions:")} ${good(initResult.agentInstructionResults.map((entry) => entry.fileName).join(", "))}`,
+					`${label("Agent instructions:")} ${instructionFiles ? good(instructionFiles) : muted("disabled")}`,
 				);
 				let completionSummary: string;
 				if (completionInstallResult) {

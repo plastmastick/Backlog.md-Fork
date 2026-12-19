@@ -9,7 +9,7 @@ import { moveWithoutReplacing } from "../core/archived-task-move.ts";
 import { CRM_VISIBILITY, parseBoardProjects, parseBoardStatusGroups } from "../core/config-schema.ts";
 import { findMilestoneRestoreConflict } from "../core/milestone-lifecycle.ts";
 import { attachMutationState } from "../core/mutation-state.ts";
-import { storedHistory } from "../core/workflow-history.ts";
+import { recordWorkflowChanges, storedHistory } from "../core/workflow-history.ts";
 import {
 	addDocumentIdentity,
 	markdownHeader,
@@ -36,7 +36,6 @@ import type {
 	MarkdownDocumentFile,
 	Milestone,
 	Task,
-	TaskStageEntry,
 } from "../types/index.ts";
 import type { BacklogConfigSource } from "../utils/backlog-directory.ts";
 import {
@@ -88,7 +87,7 @@ import {
 import { assertTaskRevision, getTaskRevision, TaskChangedError } from "../utils/task-revision.ts";
 import { sortByTaskId } from "../utils/task-sorting.ts";
 import { normalizeStoredTimestamp } from "../utils/utc-timestamp.ts";
-import { serializeConfig } from "./config-serialization.ts";
+import { readUpgradeSettings, serializeConfig } from "./config-serialization.ts";
 import { replaceRecordFile } from "./replace-record.ts";
 import {
 	type GitCheckout,
@@ -302,15 +301,10 @@ function isWithinDirectory(directory: string, path: string): boolean {
 }
 
 function normalizeRecordTimestamps(record: Task | Document): void {
-	record.createdDate = normalizeStoredTimestamp(record.createdDate);
+	if (!("status" in record && /\.\d{3}Z$/.test(record.createdDate))) {
+		record.createdDate = normalizeStoredTimestamp(record.createdDate);
+	}
 	if (record.updatedDate) record.updatedDate = normalizeStoredTimestamp(record.updatedDate);
-}
-
-function appendStageEntry(status: string, history: TaskStageEntry[] = []): TaskStageEntry[] {
-	const previous = history.at(-1);
-	const now = Date.now();
-	const enteredAt = new Date(previous ? Math.max(now, Date.parse(previous.enteredAt)) : now).toISOString();
-	return [...history, { status, enteredAt }];
 }
 
 /**
@@ -1138,7 +1132,7 @@ export class FileSystem {
 
 	async stampEditedTask(original: Task, next: Task, before: string, after: string): Promise<string> {
 		const activity = newTaskActivity(original, next);
-		const fields = parseMarkdown(before).frontmatter;
+		const fields = parseMarkdown(before, ["workflow_history"]).frontmatter;
 		if (
 			activity.length &&
 			!original.activityHistory &&
@@ -1147,21 +1141,16 @@ export class FileSystem {
 		) {
 			throw new Error(`Cannot append to invalid activity_history in task ${next.id}.`);
 		}
-		const stages =
-			original.status.toLowerCase() === next.status.toLowerCase()
-				? original.statusHistory
-				: appendStageEntry(next.status, original.statusHistory);
-		const history = storedHistory(stages, next.workflowHistory);
 		return patchFrontmatter(
 			after,
 			{
 				task_generation: await this.taskGenerationForWrite(original.filePath, before, original.taskGeneration),
-				status_history: history.status_history ?? fields.status_history,
+				status_history: fields.status_history,
 				activity_history: activity.length
 					? [...(original.activityHistory ?? []), ...activity]
 					: fields.activity_history,
 				field_updated_at: next.fieldUpdatedAt,
-				workflow_history: history.workflow_history,
+				workflow_history: storedHistory(next, original, fields.workflow_history),
 			},
 			{ keepEntryPositions: true },
 		);
@@ -1197,13 +1186,9 @@ export class FileSystem {
 				? existingTask.parentTaskId
 				: normalizedParentTaskId;
 
-		// Take the prior status and history from disk, not a possibly stale edit or board snapshot.
-		// On an unchanged status leave even malformed raw history untouched.
-		let statusHistory: TaskStageEntry[] | undefined;
-		if (!loadedFromPath) {
-			statusHistory = draftContent === undefined ? task.statusHistory : appendStageEntry(task.status);
-		} else if (existingTask && existingTask.status.toLowerCase() !== task.status.toLowerCase()) {
-			statusHistory = appendStageEntry(task.status, existingTask.statusHistory);
+		// Direct filesystem writes may not have passed through the command recorder.
+		if (existingTask && (task.workflowHistory?.length ?? 0) <= (existingTask.workflowHistory?.length ?? 0)) {
+			recordWorkflowChanges(existingTask, task);
 		}
 		const activity =
 			existingTask && draftContent === undefined ? newTaskActivity(existingTask, task, edit?.functionalSummary) : [];
@@ -1226,7 +1211,6 @@ export class FileSystem {
 			id: persistedTaskId,
 			taskGeneration,
 			parentTaskId: persistedParentTaskId,
-			statusHistory,
 			activityHistory: activityHistory ?? existingTask?.activityHistory,
 		};
 		const content = serializeTask(normalizedTask, originalContent, { previousTask: existingTask ?? undefined });
@@ -1236,7 +1220,9 @@ export class FileSystem {
 		await this.writeRecordFile(filepath, content, existingTask ? loadedFromPath : undefined);
 		task.taskGeneration = taskGeneration;
 		if (loadedFromPath) task.filePath = filepath;
-		const persistedHistory = statusHistory ?? existingTask?.statusHistory;
+		const persisted = parseTask(content);
+		task.workflowHistory = persisted.workflowHistory;
+		const persistedHistory = persisted.statusHistory;
 		if (persistedHistory) task.statusHistory = persistedHistory;
 		else delete task.statusHistory;
 		const persistedActivity =
@@ -1676,7 +1662,6 @@ export class FileSystem {
 		normalizeRecordTimestamps(task);
 		// Normalize the draft ID to uppercase before serialization
 		const content = serializeTask({ ...task, id: draftId, statusHistory: undefined, taskGeneration }, originalContent, {
-			clearStatusHistory: demotedTaskContent !== undefined,
 			previousTask: originalContent && demotedTaskContent === undefined ? parseTask(originalContent) : undefined,
 		});
 
@@ -3387,6 +3372,7 @@ ${description || `Milestone: ${title}`}`,
 		}
 
 		return {
+			...readUpgradeSettings(document),
 			projectName: config.projectName || (config.projects?.length ? basename(this.projectRoot) : ""),
 			defaultAssignee: config.defaultAssignee,
 			defaultReporter: config.defaultReporter,

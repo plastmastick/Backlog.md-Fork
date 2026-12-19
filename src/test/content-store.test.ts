@@ -128,7 +128,7 @@ describe("ContentStore", () => {
 		await safeCleanup(TEST_DIR);
 	});
 
-	it("keeps metadata edits byte-safe and records checklist changes separately from board transitions", async () => {
+	it("keeps metadata edits byte-safe and records checklist changes together with board transitions", async () => {
 		const core = new Core(TEST_DIR);
 		await initializeFilesystemTestProject(core, "Checklist history");
 		const { task, filePath } = await core.createTaskFromInput(
@@ -165,7 +165,14 @@ describe("ContentStore", () => {
 			{ at: expect.any(String), status: task.status },
 			{ at: expect.any(String), from: task.status, status: "Done", checked: { ac: [1] } },
 		]);
-		expect((await Bun.file(filePath).text()).split("workflow_history:")[1]?.split("\n---")[0]).not.toContain("status:");
+		const source = await Bun.file(filePath).text();
+		expect(source).not.toContain("status_history:");
+		expect(Bun.YAML.parse(source.split("---")[1] ?? "")).toMatchObject({
+			workflow_history: [
+				{ status: task.status, initial: true },
+				{ status: "Done", checked: { ac: [1] } },
+			],
+		});
 		expect(saved?.activityHistory?.map(({ kind }) => kind)).toEqual(["assignment", "summary"]);
 		const draft = await core.demoteTask(task.id, false);
 		if (!draft) throw new Error("Missing demoted draft");

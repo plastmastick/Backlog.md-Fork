@@ -90,7 +90,7 @@ export interface ChecklistItemNumbers {
  * that write entries live in `src/core/workflow-history.ts`. An entry never names who ran the command.
  */
 export interface WorkflowHistoryEntry {
-	/** When the command saved the task, UTC to the second. */
+	/** UTC; older entries may have only second precision. */
 	at: string;
 	/**
 	 * The status before a status change. Absent when the task entered the board (created, or promoted
@@ -693,6 +693,8 @@ export interface BacklogConfig {
 	autoOpenBrowser?: boolean;
 	/** YAML-only option for hiding draft shortcuts on a standalone live board. */
 	webHideDraftActions?: boolean;
+	dataSchemaVersion?: 1 | 2;
+	manageAgentInstructions?: boolean;
 	webShowTracker?: boolean;
 	webShowUsers?: boolean;
 	webShowReleases?: boolean;

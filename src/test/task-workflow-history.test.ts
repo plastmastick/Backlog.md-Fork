@@ -69,7 +69,7 @@ describe("task workflow history", () => {
 
 		const created = (await savedHistory(task.id)) ?? [];
 		expect(changes(created)).toEqual([{ status: "In Progress" }]);
-		expect(created[0]?.at).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+		expect(created[0]?.at).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
 		expect(Date.parse(created[0]?.at ?? "")).toBeGreaterThanOrEqual(started);
 		expect(Date.parse(created[0]?.at ?? "")).toBeLessThanOrEqual(Date.now());
 		expect(changes((await core.fs.loadDraft(demoted.id))?.workflowHistory)).toEqual([

@@ -171,6 +171,28 @@ async function chooseTask(query: string, task: Task) {
 	expect(taskSearch().value).toBe(label);
 }
 
+it("averages DEV per task after adding 10 and 20 minute visits", async () => {
+	const tasks = [[0, 10, 15, 35], [0, 10]].map((minutes, index) => {
+		const task = taskFixture(`DEMO-${index + 1}`, {
+			status: "Done",
+			statusHistory: minutes.map((minute, i) => ({
+				status: i === minutes.length - 1 ? "Done" : i === 1 ? "Planning" : "DEV",
+				enteredAt: new Date(Date.parse(createdDate) + minute * 60000).toISOString(),
+			})),
+		});
+		return { ...task, metrics: calculateStageDurations(task) };
+	});
+	const durations = spyOn(apiClient, "fetchStageDurations").mockResolvedValue({ statuses, tasks });
+	const participants = spyOn(apiClient, "fetchParticipants").mockResolvedValue([]);
+	try {
+		await render(<Statistics statuses={statuses} />, false);
+		expect(measurement(region("Average durations"), "DEV")?.firstElementChild?.textContent).toBe("20 min");
+	} finally {
+		durations.mockRestore();
+		participants.mockRestore();
+	}
+});
+
 it("uses English by default on the Statistics tab and the task page", async () => {
 	const fetchDurations = spyOn(apiClient, "fetchStageDurations").mockResolvedValue(snapshot);
 	const participants = spyOn(apiClient, "fetchParticipants").mockResolvedValue([]);

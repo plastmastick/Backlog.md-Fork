@@ -266,65 +266,99 @@ async function applyChange(fs: FileSystem, change: RecordChange) {
 	return fs.withTaskLock({ id, filePath: path }, apply);
 }
 
-/** Run before choosing project or workspace behavior. All writes are repeatable, and
- * the managed instructions are the last write so a failed run remains eligible. */
-export async function upgradeV1Project(projectRoot: string, mode: "startup" | "init" = "startup") {
-	const root = await realpath(projectRoot);
+async function checkInstructions(root: string, init: boolean) {
 	const planned = await planV1InstructionUpgrade(root);
-	if (!planned && mode === "startup") return;
-	await checkUpgradePath(root, join(root, "AGENTS.md"));
+	if (planned || init) await checkUpgradePath(root, join(root, "AGENTS.md"));
 	const claude = join(root, "CLAUDE.md");
-	// A directory is reported by the per-file refresh, not treated as damaged instruction text.
-	if ((await checkUpgradePath(root, claude)) && !(await stat(claude)).isDirectory()) await readInstructionText(claude);
-	if (!planned) return;
+	// Startup reports directories per file. Init needs a writable instruction file.
+	if ((await checkUpgradePath(root, claude)) && (init || !(await stat(claude)).isDirectory())) {
+		await readInstructionText(claude);
+	}
+	return planned;
+}
+
+/** Run before routing commands. Only config.yml records completion of the data upgrade. */
+export async function upgradeV1Project(projectRoot: string, mode: "startup" | "init" | "ui" | "mcp" = "startup") {
+	const root = await realpath(projectRoot);
 	const fs = new FileSystem(root);
 	const { configPath, backlogPath } = fs.resolveBacklogDirectoryInfo();
-	if (!configPath || !backlogPath || !existsSync(backlogPath)) return;
+	if (!configPath || !existsSync(configPath)) {
+		if (mode === "init") await checkInstructions(root, true);
+		return;
+	}
+	const initial = fs.parseConfig(await readUpgradeText(configPath), "1.x");
+	if (initial.dataSchemaVersion === 2) {
+		if (initial.manageAgentInstructions === false) return;
+		if (mode === "init") {
+			await checkInstructions(root, true);
+			return;
+		}
+		if (!(await planV1InstructionUpgrade(root))) {
+			if (mode === "startup") return;
+			return { records: 0, changedConfig: false, pending: undefined, ...(await refreshAgentInstructions(root)) };
+		}
+	}
+	if (!backlogPath || !existsSync(backlogPath)) return;
 	await checkUpgradePath(root, configPath);
 	await checkUpgradePath(root, backlogPath);
 	await checkUpgradePath(root, join(backlogPath, ".locks"));
 	return fs.withCreateLock(async () => {
 		// Another command may have completed the upgrade while this one waited.
-		const instructions = await planV1InstructionUpgrade(root);
-		if (!instructions) return;
-		await checkUpgradePath(root, instructions.path);
-		await checkUpgradePath(root, join(root, "CLAUDE.md"));
 		await checkUpgradePath(root, configPath);
-		await checkUpgradeDirectories(fs);
 		const source = await readUpgradeText(configPath);
 		const config = fs.parseConfig(source, "1.x");
-		const [tasks, docs] = await Promise.all([planTasks(fs, config), planDocuments(fs)]);
-		const { settings } = tasks;
-		const changes = [...tasks.changes, ...docs.changes];
-		const pending = docs.unreadable.length
-			? `Cannot finish the 2.0 upgrade. Run 'backlog doctor' to check unreadable documents: ${docs.unreadable.join(", ") || fs.docsDir}.`
-			: undefined;
+		const instructions =
+			config.manageAgentInstructions === false ? undefined : await checkInstructions(root, mode === "init");
+		const changes: RecordChange[] = [];
+		let settings: ReturnType<typeof categorySettings>;
+		let pending: string | undefined;
+		if (config.dataSchemaVersion !== 2) {
+			await checkUpgradeDirectories(fs);
+			const [tasks, docs] = await Promise.all([planTasks(fs, config), planDocuments(fs)]);
+			settings = tasks.settings;
+			changes.push(...tasks.changes, ...docs.changes);
+			if (docs.unreadable.length) {
+				pending = `Cannot finish the 2.0 upgrade. Run 'backlog doctor' to check unreadable documents: ${docs.unreadable.join(", ")}.`;
+			}
+		}
 		if (pending && mode === "init") throw new Error(pending);
 		if ((await readUpgradeText(configPath)) !== source) {
 			throw new Error(`${configPath} changed during upgrade. Run the command again.`);
 		}
 		// The task project fields are evidence for the config change. Keep them until it succeeds.
+		let updated = source;
 		if (settings) {
 			await checkUpgradePath(root, configPath);
-			const updated = patchConfigValues(source, configPath, settings);
+			updated = patchConfigValues(source, configPath, settings);
 			await fs.writeRecordIfUnchanged(configPath, source, updated, "projects");
 		}
 		for (const change of changes) await applyChange(fs, change);
 
-		// Re-initialization writes, reports and optionally commits the instructions itself.
-		if (mode === "init") return;
 		const result = { records: changes.length, changedConfig: !!settings, pending };
 		// Keep valid records readable. Retry after the user fixes the unreadable documents.
 		if (pending) return { ...result, updated: [], failed: [] };
-		const { path, before, after } = instructions;
-		await checkUpgradePath(root, path);
-		await checkUpgradePath(root, join(root, "CLAUDE.md"));
-		if (after && after !== before) {
-			if (before === undefined) await writeFile(path, after, { flag: "wx" });
-			else await fs.writeRecordIfUnchanged(path, before, after, "AGENTS.md");
+		// Init writes and reports its own instructions.
+		if (mode !== "init" && instructions) {
+			const { path, before, after } = instructions;
+			await checkUpgradePath(root, path);
+			if (after && after !== before) {
+				if (before === undefined) await writeFile(path, after, { flag: "wx" });
+				else await fs.writeRecordIfUnchanged(path, before, after, "AGENTS.md");
+			}
 		}
-		const refreshed = await refreshAgentInstructions(root);
-		if (after && after !== before) refreshed.updated.unshift(path);
+		const refreshed =
+			config.manageAgentInstructions !== false &&
+			(mode === "ui" || mode === "mcp" || (mode === "startup" && instructions))
+				? await refreshAgentInstructions(root)
+				: { updated: [], failed: [] };
+		if (mode !== "init" && instructions?.after && instructions.after !== instructions.before)
+			refreshed.updated.unshift(instructions.path);
+		if (config.dataSchemaVersion !== 2 && !refreshed.failed.length) {
+			await checkUpgradePath(root, configPath);
+			const completed = patchConfigValues(updated, configPath, { data_schema_version: 2 });
+			await fs.writeRecordIfUnchanged(configPath, updated, completed, "data_schema_version");
+		}
+		if (mode === "init") return;
 		return { ...refreshed, ...result };
 	});
 }

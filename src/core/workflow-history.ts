@@ -6,58 +6,110 @@ import type {
 	TaskUpdateInput,
 	WorkflowHistoryEntry,
 } from "../types/index.ts";
-import { formatUtcTimestamp } from "../utils/utc-timestamp.ts";
+import { validateStageHistory } from "../utils/stage-durations.ts";
 
-/** A position, not a timestamp, distinguishes a combined edit from two commands in the same second. */
-export function storedHistory(stages: TaskStageEntry[] | undefined, history: WorkflowHistoryEntry[] = []) {
-	const remaining: (WorkflowHistoryEntry | undefined)[] = [...history];
-	let cursor = history.length;
-	const status_history = stages?.map(({ status, enteredAt, initial }) => ({
-		status,
-		entered_at: enteredAt,
-		...(initial && { initial }),
-	}));
-	for (let i = (stages?.length ?? 0) - 1; i >= 0; i--) {
-		const stage = status_history?.[i];
-		if (!stage) continue;
-		while (cursor > 0 && !history[cursor - 1]?.status) cursor--;
-		const event = history[cursor - 1];
-		if (!event || event.status !== stage.status) continue;
-		cursor--;
-		const { at, checked, unchecked, from } = event;
-		const combined = !!(checked || unchecked);
-		Object.assign(stage, {
-			...(cursor !== i && { workflow_index: cursor }),
-			...(combined && { with_checklist: true }),
-			...(from && from !== stages?.[i - 1]?.status && { from }),
-		});
-		remaining[cursor] = combined ? { at, ...(checked && { checked }), ...(unchecked && { unchecked }) } : undefined;
+export type StoredEvent = WorkflowHistoryEntry & { initial?: true };
+
+/** Append only the new command, never the projected legacy prefix. */
+export function storedHistory(task: Task, previous?: Task, raw?: unknown) {
+	if (previous) {
+		const additions = task.workflowHistory?.slice(previous.workflowHistory?.length ?? 0) ?? [];
+		if (!additions.length) return raw;
+		return [...(Array.isArray(raw) ? raw : []), ...additions];
 	}
-	const workflow = remaining.filter((event) => event !== undefined);
-	return { status_history, workflow_history: workflow.length ? workflow : undefined };
+	const stages = task.statusHistory;
+	const events =
+		task.workflowHistory ??
+		stages?.map(({ status, enteredAt }, i) => ({
+			at: enteredAt,
+			status,
+			...(i && { from: stages[i - 1]?.status }),
+		}));
+	if (!events?.length) return;
+	return stages?.[0]?.initial ? [{ ...events[0], initial: true }, ...events.slice(1)] : events;
 }
 
 export function projectHistory(
 	stages: TaskStageEntry[] | undefined,
 	raw: unknown,
-	history: WorkflowHistoryEntry[] = [],
+	status: string,
+	history: StoredEvent[] = [],
 ) {
-	const events = [...history];
-	if (Array.isArray(raw))
-		stages?.forEach(({ status, enteredAt }, i) => {
-			const stage = raw[i];
-			const at = formatUtcTimestamp(new Date(enteredAt));
-			const from = typeof stage.from === "string" ? stage.from : stages[i - 1]?.status;
-			const index =
-				Number.isSafeInteger(stage.workflow_index) && stage.workflow_index >= 0
-					? Math.min(stage.workflow_index, events.length)
-					: i;
-			const current = events[index];
-			if (current?.status === status && current.at === at) return;
-			const combined = stage.with_checklist === true && current && !current.status;
-			events.splice(index, combined ? 1 : 0, { ...(combined && current), at, ...(from && { from }), status });
+	const legacy = stages ?? [];
+	const matches = new Map<number, StoredEvent>();
+	const consumed = new Set<StoredEvent>();
+	// Reserve precise matches before assigning original second-only commands in file order.
+	for (const precise of [true, false]) {
+		for (const event of history) {
+			if (!event.status || event.at.includes(".") !== precise) continue;
+			const index = legacy.findIndex(
+				(stage, i) =>
+					!matches.has(i) &&
+					stage.status === event.status &&
+					(precise ? stage.enteredAt === event.at : stage.enteredAt.slice(0, 19) === event.at.slice(0, 19)),
+			);
+			if (index < 0) continue;
+			matches.set(index, event);
+			consumed.add(event);
+		}
+	}
+	const events = history.filter((event) => !consumed.has(event));
+	const firstTransition = events.find((event) => event.status);
+	const tail = legacy.at(-1);
+	// An unrelated manual edit can leave a stale prefix. Start measurements at the next observed change.
+	const stale =
+		!matches.size &&
+		tail &&
+		firstTransition?.from &&
+		tail.enteredAt.slice(0, 19) < firstTransition.at.slice(0, 19) &&
+		tail.status.toLowerCase() !== firstTransition.from.toLowerCase();
+	const oldEvents = new Set<StoredEvent>();
+	legacy.forEach(({ status, enteredAt, initial }, i) => {
+		const stage = Array.isArray(raw) ? raw[i] : undefined;
+		const index = Number.isSafeInteger(stage?.workflow_index) && stage.workflow_index >= 0 ? stage.workflow_index : i;
+		const current = events[index];
+		const combined = stage?.with_checklist === true && current && !current.status;
+		const match = matches.get(i);
+		const from = stage?.from ?? match?.from ?? legacy[i - 1]?.status;
+		const restored: StoredEvent = {
+			...match,
+			...(combined && current),
+			at: enteredAt,
+			status,
+			...(initial && { initial }),
+			...(typeof from === "string" && { from }),
+		};
+		oldEvents.add(restored);
+		events.splice(index, combined ? 1 : 0, restored);
+	});
+	// A second-only checklist has a known position, not a millisecond instant.
+	const times = new Map<StoredEvent, number>();
+	let previousTime = 0;
+	for (const event of events) {
+		let time = Date.parse(event.at);
+		if (!event.status && !event.at.includes(".") && Math.floor(previousTime / 1000) === time / 1000)
+			time = previousTime;
+		times.set(event, time);
+		previousTime = time;
+	}
+	events.sort(
+		(a, b) => (times.get(a) ?? 0) - (times.get(b) ?? 0) || Number(oldEvents.has(b)) - Number(oldEvents.has(a)),
+	);
+	const visits: TaskStageEntry[] = [];
+	for (const event of events) {
+		if (!event.status || (stale && oldEvents.has(event))) continue;
+		const last = visits.at(-1);
+		if (last?.status === "Draft" && !event.from) visits.length = 0;
+		visits.push({
+			status: event.status,
+			enteredAt: new Date(event.at).toISOString(),
+			...(event.initial && { initial: true }),
 		});
-	return events.length ? events : undefined;
+	}
+	return {
+		workflowHistory: events.length ? events.map(({ initial: _, ...event }) => event) : undefined,
+		statusHistory: validateStageHistory(visits, status),
+	};
 }
 
 /*
@@ -76,7 +128,8 @@ export function statusBefore(previous: Task, visible?: Task, input?: TaskUpdateI
 
 /** A created task or a promoted draft starts on the board. There is no status before it. */
 export function recordEnteredBoard(task: Task): void {
-	task.workflowHistory = [...(task.workflowHistory ?? []), { at: formatUtcTimestamp(), status: task.status }];
+	const at = task.statusHistory?.[0]?.enteredAt ?? new Date().toISOString();
+	task.workflowHistory = [...(task.workflowHistory ?? []), { at, status: task.status }];
 }
 
 /**
@@ -96,6 +149,19 @@ export function recordMovedToDrafts(previous: Task, draft: Task, visible: Task):
 	appendChange(previous, draft, visible.status, "Draft");
 }
 
+// Projected and fully stored events can have different property order. Keep array order intact.
+function eventKey(entry: object) {
+	return JSON.stringify(entry, (_, value) =>
+		value && typeof value === "object" && !Array.isArray(value)
+			? Object.fromEntries(
+					Object.keys(value)
+						.sort()
+						.map((name) => [name, value[name]]),
+				)
+			: value,
+	);
+}
+
 /** Match the nth occurrence across copies, not repeated commands within a copy. */
 export function mergeEventHistories<T extends { at: string }>(histories: (T[] | undefined)[]): T[] | undefined {
 	const counts = new Map<string, number>();
@@ -103,16 +169,7 @@ export function mergeEventHistories<T extends { at: string }>(histories: (T[] | 
 	for (const history of histories) {
 		const seen = new Map<string, number>();
 		for (const entry of history ?? []) {
-			// Projected and fully stored events can have different property order. Keep array order intact.
-			const key = JSON.stringify(entry, (_, value) =>
-				value && typeof value === "object" && !Array.isArray(value)
-					? Object.fromEntries(
-							Object.keys(value)
-								.sort()
-								.map((name) => [name, value[name]]),
-						)
-					: value,
-			);
+			const key = eventKey(entry);
 			const occurrence = (seen.get(key) ?? 0) + 1;
 			seen.set(key, occurrence);
 			if (occurrence <= (counts.get(key) ?? 0)) continue;
@@ -124,15 +181,43 @@ export function mergeEventHistories<T extends { at: string }>(histories: (T[] | 
 	return merged.length ? merged : undefined;
 }
 
-export const mergeWorkflowHistories = mergeEventHistories<WorkflowHistoryEntry>;
+export function mergeWorkflowHistories(histories: (WorkflowHistoryEntry[] | undefined)[]) {
+	if (histories.length < 2 || !histories.some((list) => list?.some((e) => !e.at.includes(".")))) {
+		return mergeEventHistories(histories);
+	}
+	const precise = mergeEventHistories(histories.map((list) => list?.filter((e) => e.at.includes("."))));
+	if (!precise) return mergeEventHistories(histories);
+	// Each copy can claim a precise occurrence once. Reserve its exact entries first.
+	const bySecond = (event: WorkflowHistoryEntry) => eventKey({ ...event, at: event.at.slice(0, 19) });
+	const aligned = histories.map((list) => {
+		const available = new Map<string, WorkflowHistoryEntry[]>();
+		for (const event of precise) {
+			const key = bySecond(event);
+			const group = available.get(key) ?? [];
+			group.push(event);
+			available.set(key, group);
+		}
+		for (const event of list ?? []) {
+			if (!event.at.includes(".")) continue;
+			const group = available.get(bySecond(event));
+			const index = group?.findIndex((other) => other.at === event.at) ?? -1;
+			if (index >= 0) group?.splice(index, 1);
+		}
+		return list?.map((event) => (event.at.includes(".") ? event : (available.get(bySecond(event))?.shift() ?? event)));
+	});
+	return mergeEventHistories(aligned);
+}
 
 function appendChange(previous: Task, task: Task, from: string, status: string): void {
 	const ac = checklistFlips(previous.acceptanceCriteriaItems, task.acceptanceCriteriaItems);
 	const dod = checklistFlips(previous.definitionOfDoneItems, task.definitionOfDoneItems);
 
 	// Entries never carry undefined values: the YAML writer would not round-trip them.
-	const entry: WorkflowHistoryEntry = { at: formatUtcTimestamp() };
-	if (from !== status) {
+	const last = previous.workflowHistory?.at(-1);
+	const entry: WorkflowHistoryEntry = {
+		at: new Date(Math.max(Date.now(), last ? Date.parse(last.at) : 0)).toISOString(),
+	};
+	if (from.toLowerCase() !== status.toLowerCase()) {
 		entry.from = from;
 		entry.status = status;
 	}

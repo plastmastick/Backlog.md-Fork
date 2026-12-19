@@ -2659,7 +2659,7 @@ export class Core {
 
 		const priority = await this.normalizePriority(input.priority);
 		const type = await this.normalizeTaskType(input.type);
-		const createdDate = formatUtcTimestamp();
+		const createdDate = isDraft ? formatUtcTimestamp() : new Date().toISOString();
 		if (
 			input.ordinal !== undefined &&
 			(typeof input.ordinal !== "number" || !Number.isFinite(input.ordinal) || input.ordinal < 0)
@@ -2695,7 +2695,7 @@ export class Core {
 				title: input.title.trim(),
 				status: resolvedStatus,
 				...(!isDraft && {
-					statusHistory: [{ status: resolvedStatus, enteredAt: new Date(createdDate).toISOString(), initial: true }],
+					statusHistory: [{ status: resolvedStatus, enteredAt: createdDate, initial: true }],
 				}),
 				assignee: resolvedAssignees,
 				...roles,

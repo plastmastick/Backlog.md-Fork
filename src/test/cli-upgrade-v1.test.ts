@@ -4,6 +4,7 @@ import { link, mkdir, readFile, stat, symlink, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { $ } from "bun";
 import { upgradeV1Project } from "../core/upgrade-v1.ts";
+import { FileSystem } from "../file-system/operations.ts";
 import { CLI_AGENT_NUDGE_VERSION } from "../guidelines/index.ts";
 import { legacyTaskGeneration } from "../utils/task-generation.ts";
 import { getTestCliPath } from "./test-cli.ts";
@@ -25,6 +26,102 @@ describe("Backlog 1.x first use", () => {
 		root = await createTestDirOutsideRepository("upgrade-v1");
 	});
 	afterEach(async () => safeCleanup(root));
+
+	it("lists a workspace without marking the caller as upgraded", async () => {
+		await Bun.write(file("backlog/config.yml"), config);
+		await Bun.write(file("backlog-workspace.yml"), "projects: {}\n");
+		await cli("workspace", "list");
+		expect(await read("backlog/config.yml")).toBe(config);
+	});
+
+	it("keeps the on-disk version when saving a stale settings snapshot", async () => {
+		const fs = new FileSystem(root);
+		const path = file("backlog/config.yml");
+		await Bun.write(path, `${config}data_schema_version: 1\n`);
+		const stale = await fs.loadConfig();
+		if (!stale) throw new Error("Missing config");
+		await cli("task", "list");
+		await fs.saveConfig({ ...stale, defaultPort: 7342 });
+		expect(Bun.YAML.parse(await read("backlog/config.yml"))).toMatchObject({
+			data_schema_version: 2,
+			default_port: 7342,
+		});
+	});
+
+	it("does not mark an incomplete re-init", async () => {
+		const source = `${config}data_schema_version: 1\n`;
+		await Bun.write(file("backlog/config.yml"), source);
+		await mkdir(file("CLAUDE.md"));
+		expect((await cli("init", "Receipts", "--defaults", "--no-git").nothrow()).exitCode).toBe(1);
+		expect(await read("backlog/config.yml")).toBe(source);
+	});
+
+	it("marks a fresh board during init and preserves its version when management is disabled", async () => {
+		await cli("init", "Receipts", "--defaults", "--no-git");
+		const settings = await read("backlog/config.yml");
+		expect(Bun.YAML.parse(settings)).toMatchObject({ data_schema_version: 2 });
+		const instructions = await read("AGENTS.md");
+		await Bun.write(file("backlog/config.yml"), `${settings}manage_agent_instructions: false\n`);
+		await cli("init", "Receipts", "--defaults", "--no-git");
+		expect(await read("AGENTS.md")).toBe(instructions);
+	});
+
+	it.each(["", "data_schema_version: 1\n"])("upgrades data despite current instructions: %s", async (version) => {
+		await Bun.write(file("backlog/config.yml"), config + version);
+		await Bun.write(file("AGENTS.md"), oldBlock.replace("1.57.4", CLI_AGENT_NUDGE_VERSION));
+		await Bun.write(file("backlog/archive/tasks/task-2 - Shipped.md"), finished);
+		await cli("task", "list");
+		expect(await read("backlog/completed/task-2 - Shipped.md")).toBe(finished);
+		expect(Bun.YAML.parse(await read("backlog/config.yml"))).toMatchObject({ data_schema_version: 2 });
+	});
+
+	it("leaves disabled instructions alone during migration, UI startup, settings saves and re-init", async () => {
+		await Bun.write(file("backlog/config.yml"), `${config}manage_agent_instructions: false\n`);
+		await Bun.write(file("CLAUDE.md"), oldBlock);
+		await Bun.write(file("backlog/archive/tasks/task-2 - Shipped.md"), finished);
+		await cli("task", "list");
+		expect(await read("backlog/completed/task-2 - Shipped.md")).toBe(finished);
+		expect(await Bun.file(file("AGENTS.md")).exists()).toBe(false);
+		const bytes = Buffer.from([255]);
+		await Bun.write(file("AGENTS.md"), bytes);
+		await upgradeV1Project(root, "ui");
+		await upgradeV1Project(root, "mcp");
+		await cli("config", "set", "defaultPort", "6421");
+		await cli("init", "Receipts", "--defaults", "--no-git");
+		await cli("agent-instructions");
+		expect(await readFile(file("AGENTS.md"))).toEqual(bytes);
+		expect(await read("CLAUDE.md")).toBe(oldBlock);
+		expect(Bun.YAML.parse(await read("backlog/config.yml"))).toMatchObject({
+			data_schema_version: 2,
+			manage_agent_instructions: false,
+		});
+	});
+
+	it.each([
+		"data_schema_version: 3",
+		"data_schema_version: '2'",
+		"data_schema_version: 1.5",
+		"data_schema_version: 2.0",
+		"data_schema_version: null",
+		"manage_agent_instructions: 'false'",
+		"manage_agent_instructions: null",
+	])("rejects %s before writing", async (setting) => {
+		const source = `${config}${setting}\n`;
+		await Bun.write(file("backlog/config.yml"), source);
+		const path = "backlog/archive/tasks/task-2 - Shipped.md";
+		await Bun.write(file(path), finished);
+		for (const args of [
+			["task", "list"],
+			["init", "Receipts", "--defaults", "--no-git"],
+		]) {
+			const result = await cli(...args).nothrow();
+			expect(result.exitCode).toBe(1);
+			expect(result.stderr.toString()).toContain(setting.split(":")[0] ?? setting);
+		}
+		expect(await read(path)).toBe(finished);
+		expect(await read("backlog/config.yml")).toBe(source);
+		expect(await Bun.file(file("AGENTS.md")).exists()).toBe(false);
+	});
 
 	it.each(["config", "task"])("rejects invalid UTF-8 in a %s comment before any upgrade writes", async (kind) => {
 		const settings = "backlog/config.yml";
@@ -392,11 +489,13 @@ describe("Backlog 1.x first use", () => {
 		expect(result.stdout.toString()).toContain("Visible");
 		expect(result.stderr.toString()).toContain("doc-2 - Broken.md");
 		expect(await readFile(file(broken))).toEqual(bytes);
+		expect(await read("backlog/config.yml")).toBe(config);
 		expect(await Bun.file(file("AGENTS.md")).exists()).toBe(false);
 
 		await Bun.write(file(broken), "---\nid: doc-2\ntitle: Fixed\ntags: [receipt]\n---\n");
 		const docs = await cli("doc", "list", "--labels", "receipt", "--json");
 		expect(docs.json().documents).toMatchObject([{ id: "doc-2", labels: ["receipt"] }]);
+		expect(Bun.YAML.parse(await read("backlog/config.yml"))).toMatchObject({ data_schema_version: 2 });
 		expect(await read("AGENTS.md")).toContain(currentVersion);
 	});
 
@@ -444,13 +543,13 @@ describe("Backlog 1.x first use", () => {
 		expect(await Bun.file(file("AGENTS.md")).exists()).toBe(false);
 	});
 
-	it("keeps configured children and skips further upgrades until the old instructions return", async () => {
+	it("keeps configured children and skips further data upgrades even if instructions change", async () => {
 		const workspace = `${config}projects: [api, ./offline]\n`;
 		await Bun.write(file("backlog/config.yml"), workspace);
 		await Bun.write(file("api/backlog/config.yml"), "project_name: API\nfilesystem_only: true\n");
 		await Bun.write(file("AGENTS.md"), oldBlock.replace(/<!-- backlog.md-instructions-version: .* -->\n/, ""));
 		await cli("--project", ".", "task", "list");
-		expect(await read("backlog/config.yml")).toBe(workspace);
+		expect(await read("backlog/config.yml")).toBe(`${workspace}data_schema_version: 2\n`);
 		expect(await read("AGENTS.md")).toContain(currentVersion);
 		const archived = "backlog/archive/tasks/task-2 - Shipped.md";
 		await Bun.write(file(archived), finished);
@@ -458,6 +557,9 @@ describe("Backlog 1.x first use", () => {
 		expect(await read(archived)).toBe(finished);
 		await Bun.write(file("AGENTS.md"), oldBlock);
 		await cli("--project", ".", "task", "list");
-		expect(await read("backlog/completed/task-2 - Shipped.md")).toBe(finished);
+		expect(await read("AGENTS.md")).toContain(currentVersion);
+		await unlink(file("AGENTS.md"));
+		await cli("--project", ".", "task", "list");
+		expect(await read(archived)).toBe(finished);
 	});
 });

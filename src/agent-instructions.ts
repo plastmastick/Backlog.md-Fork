@@ -1,7 +1,6 @@
 /**
  * The managed Backlog block in agent instruction files. This file alone knows its markers, the 1.x MCP markers it
- * replaces, which files hold the block, and how a block is found, written and refreshed. The first 2.0
- * instruction block in AGENTS.md also records a completed project upgrade.
+ * replaces, which files hold the block, and how a block is found, written and refreshed.
  */
 import { existsSync } from "node:fs";
 import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
@@ -115,8 +114,7 @@ export async function readInstructionText(path: string): Promise<string> {
 	}
 }
 
-/** A 1.x MCP installation can have no block at all. Only a managed 2.x or newer block
- * proves that the project has already crossed the 2.0 data boundary. */
+/** A 1.x MCP installation can have no block at all. This checks instructions only. */
 export async function planV1InstructionUpgrade(projectRoot: string) {
 	const path = join(projectRoot, "AGENTS.md");
 	let before: string | undefined;

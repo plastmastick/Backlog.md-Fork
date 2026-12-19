@@ -61,6 +61,11 @@ export function parseFrontmatter(
 	// In particular, UTC midnight is a timestamp when its source includes a time, not a date-only value.
 	for (const key of dateFields) {
 		const value = file.data[key];
+		if (key === "workflow_history" && Array.isArray(value)) {
+			for (const event of value) {
+				if (event?.at instanceof Date && dateScalars.has(event.at)) event.at = dateScalars.get(event.at);
+			}
+		}
 		if (value instanceof Date && dateScalars.has(value)) file.data[key] = dateScalars.get(value);
 	}
 	return { data: file.data, content: file.content };

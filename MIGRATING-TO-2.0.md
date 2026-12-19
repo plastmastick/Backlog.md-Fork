@@ -6,7 +6,7 @@ Then update Backlog.md to 2.0 with your usual package manager. Leave your config
 
 ## First use
 
-Run these commands in your existing project folder. The first one, `backlog task list`, upgrades your files automatically without asking for confirmation.
+Run these commands in your existing project folder. The first one, `backlog task list`, upgrades your files automatically without asking for confirmation. To keep your instruction files untouched, set `manage_agent_instructions: false` in your project YAML before running it.
 
 ```bash
 backlog task list
@@ -14,6 +14,10 @@ backlog task list --completed
 backlog task list --archived
 backlog doctor
 ```
+
+Backlog checks and converts data when `data_schema_version` in `config.yml` is absent or the integer `1`, even with current agent instructions. It writes `2` only after successful processing, including documents. If the upgrade stops or reports unreadable documents, fix the reported problem and retry. Some records may already have changed.
+
+New boards start at `2`. At `2`, Backlog skips data conversion even if you delete `AGENTS.md`. Other values stop the upgrade before writes. Do not edit this internal marker to skip a migration. Ordinary settings saves preserve it. The JSON response field `schemaVersion` is unrelated.
 
 ## Breaking change for MCP users
 
@@ -29,11 +33,11 @@ Agents now use the improved command-line interface (CLI). Its built-in instructi
 
 ### How Backlog updates agent instructions
 
-On the first upgrade, Backlog adds or updates its section in `AGENTS.md` after it finishes upgrading your data. It preserves the rest of the file. If you remove that section or restore an old or unversioned copy, Backlog checks the project again and skips records it already converted.
+By default (`manage_agent_instructions: true` or omitted), Backlog adds or updates its section in `AGENTS.md` and preserves the rest of the file. Removing the section or restoring an older copy can trigger another instruction update, not a data migration.
 
 Backlog also refreshes existing Backlog sections in `CLAUDE.md`. It leaves all other instruction files alone. If your agent reads a different file, update any old Backlog MCP instructions there to tell it to run `backlog agent-instructions`.
 
-After the upgrade, Backlog refreshes its sections only when the built-in instructions change.
+With `manage_agent_instructions: false`, CLI, browser and terminal UI startup and repeated `init` leave both files alone, including any previously added sections. `backlog agent-instructions` still works. Use a YAML boolean: quoted strings such as `"false"` and other non-boolean values stop processing before writes.
 
 ## Native multi-project support
 

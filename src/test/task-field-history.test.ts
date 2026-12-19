@@ -19,7 +19,7 @@ id: TASK-1
 title: Sample
 status: Done
 status_history:
-  - {status: Done, entered_at: '2026-01-02T03:04:05.000Z', from: To Do, with_checklist: true}
+  - {status: Done, entered_at: '2026-01-02T03:04:05.123Z', from: To Do, with_checklist: true}
 workflow_history:
   - {at: '${at}', checked: {ac: [1]}}
 ---
@@ -35,10 +35,16 @@ workflow_history:
   - {at: '2026-01-02T03:04:06Z', from: Done, status: Draft}
 ---
 `);
-	expect(board.workflowHistory).toEqual([event]);
+	const precise = { ...event, at: "2026-01-02T03:04:05.123Z" };
+	expect(board.workflowHistory).toEqual([precise]);
 	expect(promoted.workflowHistory).toHaveLength(3);
-	expect(mergeWorkflowHistories([board.workflowHistory, promoted.workflowHistory])).toEqual(promoted.workflowHistory);
-	expect(mergeWorkflowHistories([promoted.workflowHistory, board.workflowHistory])).toEqual(promoted.workflowHistory);
+	const expected = [
+		precise,
+		{ at: "2026-01-02T03:04:06Z", from: "Done", status: "Draft" },
+		{ at: "2026-01-02T03:04:07.000Z", status: "To Do" },
+	];
+	expect(mergeWorkflowHistories([board.workflowHistory, promoted.workflowHistory])).toEqual(expected);
+	expect(mergeWorkflowHistories([promoted.workflowHistory, board.workflowHistory])).toEqual(expected);
 });
 
 it("keeps repeated checklist flips within one second across two copies", () => {

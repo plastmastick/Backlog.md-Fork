@@ -1,4 +1,4 @@
-import { projectHistory } from "../core/workflow-history.ts";
+import { projectHistory, type StoredEvent } from "../core/workflow-history.ts";
 import {
 	type ChecklistItemNumbers,
 	type Decision,
@@ -11,7 +11,6 @@ import {
 	type TaskFieldTimes,
 	type TaskRoles,
 	type TaskStageEntry,
-	type WorkflowHistoryEntry,
 } from "../types/index.ts";
 import { parseSourceQuestion } from "../utils/decision-source-question.ts";
 import { normalizeDueDate } from "../utils/due-date.ts";
@@ -73,18 +72,17 @@ function isStructuredDependency(value: unknown): boolean {
 	return Array.isArray(value) || Object.prototype.toString.call(value) === "[object Object]";
 }
 
-function parseStatusHistory(value: unknown, status: string): TaskStageEntry[] | undefined {
+function parseStatusHistory(value: unknown): TaskStageEntry[] | undefined {
 	if (!Array.isArray(value)) return undefined;
 	return validateStageHistory(
 		value.map((entry: unknown) => {
 			if (!entry || typeof entry !== "object" || !("status" in entry) || !("entered_at" in entry)) return undefined;
 			return {
 				status: entry.status,
-				enteredAt: entry.entered_at,
+				enteredAt: entry.entered_at instanceof Date ? entry.entered_at.toISOString() : entry.entered_at,
 				...("initial" in entry && { initial: entry.initial }),
 			};
 		}),
-		status,
 	);
 }
 
@@ -112,16 +110,17 @@ function readItemNumbers(value: unknown): ChecklistItemNumbers | undefined {
 }
 
 /** Keep each readable entry, as field_updated_at does. Entries are rebuilt in one key order. */
-function readWorkflowHistory(value: unknown): WorkflowHistoryEntry[] | undefined {
+function readWorkflowHistory(value: unknown): StoredEvent[] | undefined {
 	if (!Array.isArray(value)) return;
-	const entries: WorkflowHistoryEntry[] = [];
+	const entries: StoredEvent[] = [];
 	for (const item of value) {
 		if (!item || typeof item !== "object" || Array.isArray(item)) continue;
 		const fields = item as Record<string, unknown>;
 		// YAML reads an unquoted timestamp as a Date.
 		const at = fields.at instanceof Date ? fields.at : parseStoredUtcDate(String(fields.at ?? ""));
 		if (!at || Number.isNaN(at.getTime())) continue;
-		const entry: WorkflowHistoryEntry = { at: formatUtcTimestamp(at) };
+		const entry: StoredEvent = { at: String(fields.at).includes(".") ? at.toISOString() : formatUtcTimestamp(at) };
+		if (fields.initial === true) entry.initial = true;
 		if (typeof fields.from === "string") entry.from = fields.from;
 		if (typeof fields.status === "string") entry.status = fields.status;
 		const checked = readItemNumbers(fields.checked);
@@ -146,10 +145,19 @@ function readTaskBody(content: string) {
 }
 
 export function parseTask(content: string): Task {
-	const { frontmatter, content: rawContent } = parseMarkdown(content, ["created_date", "updated_date"]);
+	const { frontmatter, content: rawContent } = parseMarkdown(content, [
+		"created_date",
+		"updated_date",
+		"workflow_history",
+	]);
 	const id = String(frontmatter.id || "");
 	const status = String(frontmatter.status || "");
-	const statusHistory = parseStatusHistory(frontmatter.status_history, status);
+	const { statusHistory, workflowHistory } = projectHistory(
+		parseStatusHistory(frontmatter.status_history),
+		frontmatter.status_history,
+		status,
+		readWorkflowHistory(frontmatter.workflow_history),
+	);
 	const activityHistory = parseTaskActivity(frontmatter.activity_history);
 	const taskGeneration = readTaskGeneration(frontmatter.task_generation);
 	const dependencies = frontmatter.dependencies;
@@ -213,11 +221,7 @@ export function parseTask(content: string): Task {
 		type: frontmatter.type ? String(frontmatter.type) : undefined,
 		ordinal: frontmatter.ordinal !== undefined ? Number(frontmatter.ordinal) : undefined,
 		onStatusChange: frontmatter.onStatusChange ? String(frontmatter.onStatusChange) : undefined,
-		workflowHistory: projectHistory(
-			statusHistory,
-			frontmatter.status_history,
-			readWorkflowHistory(frontmatter.workflow_history),
-		),
+		workflowHistory,
 	};
 }
 

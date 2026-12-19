@@ -2,11 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, setSystemTime, spyOn } fro
 import * as fsPromises from "node:fs/promises";
 import { basename, join } from "node:path";
 import { Core } from "../core/backlog.ts";
-import { parseTask } from "../markdown/parser.ts";
+import { parseMarkdown, parseTask } from "../markdown/parser.ts";
+import { calculateStageDurations } from "../utils/stage-durations.ts";
 import { createTestDirOutsideRepository, safeCleanup } from "./test-utils.ts";
 
 const CREATED = "2025-02-01T10:00:00Z";
-const INITIAL = { status: "To Do", enteredAt: "2025-02-01T10:00:00.000Z", initial: true } as const;
+const INITIAL = { status: "To Do", enteredAt: "2025-02-01T10:00:00.765Z", initial: true } as const;
 const ENTRY_TIME = "2025-02-01T11:00:01.234Z";
 const IN_PROGRESS = { status: "In Progress", enteredAt: ENTRY_TIME };
 
@@ -35,14 +36,120 @@ describe("persisted stage history", () => {
 		await safeCleanup(root);
 	});
 
+	it("reads legacy split commands without rewriting a card and sums revisits before averaging", async () => {
+		const path = join(core.fs.tasksDir, "task-7 - Sample.md");
+		const source = `---
+id: TASK-7
+title: Sample
+status: Done
+created_date: '${CREATED}'
+status_history:
+  - {status: DEV, entered_at: '2025-02-01T10:00:00.000Z', initial: true}
+  - {status: Review, entered_at: '2025-02-01T10:10:00.000Z', workflow_index: 2, with_checklist: true}
+  - {status: DEV, entered_at: '2025-02-01T10:15:00.000Z', workflow_index: 3}
+  - {status: Done, entered_at: '2025-02-01T10:35:00.000Z', workflow_index: 4}
+workflow_history:
+  - {at: '2025-02-01T10:05:00Z', checked: {ac: [1]}}
+  - {at: '2025-02-01T10:10:00Z', checked: {dod: [2]}}
+---
+`;
+		await Bun.write(path, source);
+		const task = await core.fs.loadTask("TASK-7");
+		if (!task) throw new Error("Missing sample");
+		expect(await Bun.file(path).text()).toBe(source);
+		expect(task.workflowHistory?.map((e) => e.status)).toEqual(["DEV", undefined, "Review", "DEV", "Done"]);
+		expect(task.workflowHistory?.[2]).toMatchObject({ from: "DEV", checked: { dod: [2] } });
+		const metrics = calculateStageDurations(task);
+		expect(metrics).toMatchObject({ incompleteHistory: false, ideaToStart: 0, ideaToFinish: 35 * 60000 });
+		expect(metrics.closed[0]).toEqual({ status: "DEV", milliseconds: 30 * 60000 });
+		const other = calculateStageDurations({
+			...task,
+			status: "Review",
+			statusHistory: task.statusHistory?.slice(0, 2),
+		});
+		expect(other.closed[0]?.milliseconds).toBe(10 * 60000);
+		setSystemTime(new Date(ENTRY_TIME));
+		await core.updateTaskFromInput(task.id, { status: "In Progress" }, false);
+		const saved = await Bun.file(path).text();
+		expect(saved).toContain(source.slice(source.indexOf("status_history:"), source.indexOf("workflow_history:")));
+		expect(parseMarkdown(saved).frontmatter.workflow_history).toEqual([
+			{ at: "2025-02-01T10:05:00Z", checked: { ac: [1] } },
+			{ at: "2025-02-01T10:10:00Z", checked: { dod: [2] } },
+			{ at: ENTRY_TIME, from: "Done", status: "In Progress" },
+		]);
+		expect(parseTask(saved).workflowHistory?.slice(0, 5)).toEqual(task.workflowHistory);
+	});
+
+	it.each(["2025-02-01T10:00:00Z", "2025-02-01T10:00:00.100Z"])(
+		"pairs repeated visits one-to-one with %s",
+		async (second) => {
+			const path = join(core.fs.tasksDir, "task-7 - Sample.md");
+			await Bun.write(
+				path,
+				`---
+id: TASK-7
+title: Sample
+status: DEV
+created_date: '2025-02-01T10:00:00.100Z'
+status_history:
+  - {status: DEV, entered_at: '2025-02-01T10:00:00.100Z', initial: true}
+  - {status: DReview, entered_at: '2025-02-01T10:00:00.300Z'}
+  - {status: DEV, entered_at: '2025-02-01T10:00:00.700Z'}
+workflow_history:
+  - {status: DEV, at: 2025-02-01T10:00:00Z, checked: {ac: [1]}}
+  - {status: DEV, at: ${second}, checked: {ac: [2]}}
+  - {status: QA, at: '2025-02-01T10:00:00.700Z'}
+  - {status: DEV, at: '2025-02-01T10:00:00.900Z'}
+---
+`,
+			);
+			const task = await core.fs.loadTask("TASK-7");
+			if (!task) throw new Error("Missing sample");
+			const exact = second.includes(".");
+			expect(task.workflowHistory?.map((e) => [e.status, e.at.slice(20, 23), e.checked?.ac])).toEqual([
+				["DEV", "100", [exact ? 2 : 1]],
+				["DReview", "300", undefined],
+				["DEV", "700", [exact ? 1 : 2]],
+				["QA", "700", undefined],
+				["DEV", "900", undefined],
+			]);
+			expect(task.statusHistory?.map((visit) => visit.enteredAt)).toEqual(
+				task.workflowHistory?.map((event) => event.at),
+			);
+			expect(calculateStageDurations(task)).toMatchObject({ incompleteHistory: false, ideaToStart: 0 });
+			await core.updateTaskFromInput(task.id, { description: "Body" }, false);
+			expect((await core.fs.loadTask(task.id))?.workflowHistory).toEqual(task.workflowHistory);
+		},
+	);
+
+	it("keeps distinct millisecond visits even when the status repeats without an intervening record", () => {
+		const task = parseTask(`---
+id: TASK-7
+title: Sample
+status: DEV
+created_date: '2025-02-01T10:00:00Z'
+status_history: [{status: DEV, entered_at: '2025-02-01T10:00:00.100Z', initial: true}]
+workflow_history:
+  - {at: '2025-02-01T10:00:00Z', status: DEV}
+  - {at: '2025-02-01T10:00:00.200Z', status: DEV}
+---
+`);
+		expect(task.statusHistory?.map((e) => e.enteredAt)).toEqual([
+			"2025-02-01T10:00:00.100Z",
+			"2025-02-01T10:00:00.200Z",
+		]);
+		expect(calculateStageDurations(task)).toMatchObject({ incompleteHistory: true, ideaToStart: null });
+	});
+
 	it("records the same creation instant in numeric and UUID Markdown", async () => {
 		const numeric = await core.createTaskFromInput({ title: "Numeric card" }, false);
 		const queued = await core.createUuidTaskFromInput({ title: "Queued card" });
 		for (const path of [numeric.filePath ?? "", join(root, queued.path)]) {
 			const content = await Bun.file(path).text();
-			expect(content).toContain("status_history:");
-			expect(content).toContain("entered_at: '2025-02-01T10:00:00.000Z'");
-			expect(parseTask(content)).toMatchObject({ createdDate: CREATED, statusHistory: [INITIAL] });
+			expect(content).not.toContain("status_history:");
+			expect(content).toContain("at: '2025-02-01T10:00:00.765Z'");
+			expect(parseTask(content)).toMatchObject({ createdDate: INITIAL.enteredAt, statusHistory: [INITIAL] });
+			expect(calculateStageDurations(parseTask(content)).incompleteHistory).toBe(false);
 		}
 	});
 
@@ -238,7 +345,11 @@ describe("persisted stage history", () => {
 		const edited = await core.editTaskOrDraft(newDraft.id, { status: "In Progress" }, false);
 		const published = await core.filesystem.listTasks();
 		expect(published).toHaveLength(2);
-		for (const task of published) expect(task).toMatchObject({ createdDate: CREATED, statusHistory: [IN_PROGRESS] });
+		for (const task of published)
+			expect(task).toMatchObject({
+				createdDate: task.title === original.title ? INITIAL.enteredAt : CREATED,
+				statusHistory: [IN_PROGRESS],
+			});
 		expect(edited.task.statusHistory).toEqual([IN_PROGRESS]);
 	});
 });

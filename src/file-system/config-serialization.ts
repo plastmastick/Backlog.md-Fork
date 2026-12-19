@@ -3,6 +3,30 @@ import { type Document, isCollection, isMap, isNode, isScalar, parseDocument, vi
 import { CRM_VISIBILITY } from "../core/config-schema.ts";
 import type { BacklogConfig } from "../types/index.ts";
 
+/** These YAML keys belong to startup, not to the editable settings snapshot. */
+export function readUpgradeSettings(document: Document) {
+	const settings: Pick<BacklogConfig, "dataSchemaVersion" | "manageAgentInstructions"> = {};
+	if (!isMap(document.contents)) return settings;
+	for (const { key, value } of document.contents.items) {
+		if (!isScalar(key)) continue;
+		if (key.value === "data_schema_version") {
+			if (settings.dataSchemaVersion !== undefined) throw new Error("Duplicate data_schema_version.");
+			// YAML floats such as 2.0 also become the JavaScript number 2.
+			if (!isScalar(value) || (value.value !== 1 && value.value !== 2) || /[.eE]/.test(value.source ?? "")) {
+				throw new Error("data_schema_version must be the integer 1 or 2.");
+			}
+			settings.dataSchemaVersion = value.value;
+		} else if (key.value === "manage_agent_instructions") {
+			if (settings.manageAgentInstructions !== undefined) throw new Error("Duplicate manage_agent_instructions.");
+			if (!isScalar(value) || typeof value.value !== "boolean") {
+				throw new Error("manage_agent_instructions must be true or false.");
+			}
+			settings.manageAgentInstructions = value.value;
+		}
+	}
+	return settings;
+}
+
 function commentsIn(value: unknown): string {
 	if (!isNode(value)) return "";
 	const comments: string[] = [];
@@ -73,6 +97,7 @@ export function patchConfigValues(original: string | undefined, path: string, va
 		});
 		if (!document.contents) document.contents = document.createNode({});
 		if (!isMap(document.contents)) throw new Error("Expected a YAML mapping of settings.");
+		readUpgradeSettings(document);
 		const mapping = document.contents;
 		const previous = document.toJS() as Record<string, unknown>;
 		for (const [key, value] of Object.entries(values)) {

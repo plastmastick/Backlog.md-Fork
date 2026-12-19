@@ -786,7 +786,10 @@ describe("BacklogServer task roles", () => {
 			web_show_releases: "webShowReleases",
 			web_show_stage_durations: "webShowStageDurations",
 		};
-		await Bun.write(path, `${await Bun.file(path).text()}web_show_users: 'false'\ncustom_data: preserved\n`);
+		await Bun.write(
+			path,
+			`${await Bun.file(path).text()}data_schema_version: 2\nweb_show_users: 'false'\ncustom_data: preserved\n`,
+		);
 		const defaults = Object.fromEntries(Object.values(keys).map((field) => [field, true]));
 		expect(await (await request(route)).json()).toMatchObject(defaults);
 		for (const [key, field] of Object.entries(keys)) {
